@@ -1,0 +1,22 @@
+# Toolkit deployment inventory fragment; not a launch configuration.
+interface_version: '1.0'
+controllers:
+  dobot:
+    repository: https://github.com/yizhongzhang1989/dobot_control
+    model: Dobot M1 Pro
+    version: '0.2.0'
+    control_framework: ros2_control
+    maturity: development
+    namespace: /dobot
+    simulation_url: http://127.0.0.1:8096
+    namespace_cli: 'namespace:='
+    joint_types: [revolute, revolute, prismatic, revolute]
+    simulation_capabilities: [state, frames, control_lease, enable, disable, stop, movej, movel, movec, trajectory, servo_joints, servo_pose, servo_twist, runtime_settings, calibration, diagnostics]
+    hardware_default_capabilities: [state, frames, settings, diagnostics]
+    hardware_opt_in_capabilities: [control_lease, enable, disable, stop, movej, runtime_settings, calibration]
+    validation:
+      simulation: verified
+      hardware_feedback: verified
+      hardware_motion: limited_joint_trials
+      hardware_stop_and_explicit_recovery: verified
+      hardware_cartesian: unverified

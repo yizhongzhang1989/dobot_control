@@ -1,0 +1,240 @@
+"""Single-use joint and mode requests between the M1 application and its ROS driver."""
+
+import hashlib
+import hmac
+import math
+import os
+import secrets
+import struct
+import time
+
+from . import model as m, wide
+
+KEY_ENV = "DOBOT_CONTROL_SESSION_KEY"
+CANCEL_ENV = "DOBOT_CONTROL_CANCEL_PATH"
+TARGET = "firmware.endpoint"
+TICKET = "firmware.ticket"
+MAC = "firmware.signature"
+ENABLE, DISABLE, MOVE, RECOVER = 1, 2, 3, 4
+ADOPT_STOP = 5
+ATTACH = 6  # Bind an already powered, stationary device. Never powers it on.
+# The signed operation binds both the joint and its exact requested ratio.
+# The driver checks the direction-specific cap again against fresh feedback.
+WIDE = {
+    axis * 100 + speed: (axis, speed)
+    for axis, (up, down) in enumerate(zip(wide.POSITIVE, wide.NEGATIVE), 1)
+    for speed in range(1, max(up[0], down[0]) + 1)
+}
+MOVES = frozenset((MOVE, *WIDE))
+TICKET_LIFE = 1.5
+
+
+def parameter_schema():
+    # The reusable plugin accepts typed per-joint double arrays. An atomic
+    # request is only an admission ticket: the parameter callback cannot move.
+    return {
+        name: dict(value=[0.0] * 4, unit=unit, minimum=lo, maximum=hi)
+        for name, unit, lo, hi in [
+            (TARGET, "SI", -7.0, 7.0),
+            (TICKET, "internal", 0.0, float(2**49)),
+            (MAC, "internal", 0.0, float(2**32)),
+        ]
+    }
+
+
+def load_key():
+    try:
+        key = bytes.fromhex(os.environ.get(KEY_ENV, ""))
+    except ValueError:
+        key = b""
+    if len(key) != 32:
+        raise RuntimeError("writable hardware requires a paired ros2_control launch")
+    return key
+
+
+def cancel_generation():
+    path = os.environ.get(CANCEL_ENV)
+    if not path:
+        raise RuntimeError("missing controller launch cancellation channel")
+    return os.stat(path, follow_symlinks=False).st_size
+
+
+def cancel_pending(transport=None):
+    """Fence in-flight hardware admission before waiting for service or app locks.
+
+    The file is private to this launch; only the generation (size) is observed.
+    An absent channel already prevents new sends. Never block an urgent hold
+    merely because the original launcher has exited.
+    """
+    path = os.environ.get(CANCEL_ENV)
+    if not path:
+        return False
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            return os.write(fd, b"\x00") == 1
+        finally:
+            os.close(fd)
+    except OSError:
+        # Removing a broken channel prevents a pending command from validating.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return False
+
+
+def _signature(key, ticket, target, generation):
+    packed = struct.pack("!8dQ", *ticket, *target, generation)
+    return hmac.new(key, packed, hashlib.sha256).digest()[:16]
+
+
+def _signed_parameters(key, epoch, operation, target, valid_until=None, *, cancel_epoch=None):
+    generation = cancel_generation()
+    if cancel_epoch is not None and generation != cancel_epoch:
+        raise RuntimeError("hardware admission cancelled before signing")
+    identifier = secrets.randbits(48) + 1
+    now = time.monotonic()
+    expires = now + TICKET_LIFE
+    if valid_until is not None:
+        if (
+            type(valid_until) not in (int, float)
+            or not math.isfinite(valid_until)
+            or valid_until <= now
+        ):
+            raise RuntimeError("hardware admission deadline expired")
+        if operation == ENABLE and valid_until - now < 2.1:
+            raise RuntimeError("insufficient enable window")
+        expires = min(valid_until, expires)
+    ticket = [float(operation), float(identifier), float(epoch), expires]
+    target = list(map(float, target))
+    mac = list(map(float, struct.unpack("!4I", _signature(key, ticket, target, generation))))
+    return identifier, {TARGET: target, TICKET: ticket, MAC: mac}
+
+
+def verify(changes, key, expected_epoch):
+    """Verify a single-use ticket before any hardware state is modified."""
+    if set(changes) != {TARGET, TICKET, MAC}:
+        raise ValueError("incomplete firmware ticket")
+    target = m.vector(changes[TARGET])
+    ticket = m.vector(changes[TICKET])
+    mac = m.vector(changes[MAC])
+    op, identifier, epoch, expires = ticket
+    generation = cancel_generation()
+    if (
+        (op not in (ENABLE, DISABLE, RECOVER, ADOPT_STOP, ATTACH) and op not in MOVES)
+        or identifier != int(identifier)
+        or not 0 < identifier <= 2**48
+        or epoch != expected_epoch
+        or not 0 < expires - time.monotonic() <= TICKET_LIFE
+        or any(v != int(v) or not 0 <= v < 2**32 for v in mac)
+        or not hmac.compare_digest(
+            struct.pack("!4I", *map(int, mac)), _signature(key, ticket, target, generation)
+        )
+    ):
+        raise RuntimeError("invalid or expired hardware authorization")
+    return op, int(identifier), expires, target, generation
+
+
+def _authorize(transport, operation, target, valid_until=None, *, cancel_epoch=None, source=None):
+    """Request-local, monotonic, non-replayable proof; never renew or retry here."""
+    from rcl_interfaces.srv import SetParametersAtomically
+    from rclpy.parameter import Parameter
+
+    if cancel_epoch is None:
+        cancel_epoch = cancel_generation()
+    key = load_key()
+    # The 20 Hz hardware publisher may lag a completed stop, controller
+    # switch or previous one-shot permit. Wait for a new challenge *before*
+    # signing; a submitted request is never replayed on error.
+    started = time.monotonic()
+    state = transport.read()
+    while (
+        state.get("driver_monotonic", 0) < started
+        or (state.get("feedback_frozen") and operation != RECOVER)
+        or (operation in MOVES and state.get("firmware_input") != "idle")
+        or (
+            operation == RECOVER
+            and any(state.get("ros2_control", {}).get(k) for k in ("stopping", "armed", "claimed"))
+        )
+    ):
+        if time.monotonic() - started > 0.6:
+            raise RuntimeError("fresh hardware challenge unavailable")
+        time.sleep(0.005)
+        state = transport.read()
+    if (
+        state.get("backend") != "hardware"
+        or not state.get("connected")
+        or state.get("read_only", True)
+    ):
+        raise RuntimeError("fresh writable hardware state required")
+    if operation == ATTACH and (
+        not state.get("attachable")
+        or source != (state["feedback_generation"], state["takeover_generation"])
+        or not m.near(state["positions"], target)
+    ):
+        raise RuntimeError("Drive state changed before attaching")
+    epoch = state["firmware_epoch"]
+    identifier, changes = _signed_parameters(
+        key, epoch, operation, target, valid_until, cancel_epoch=cancel_epoch
+    )
+    client = transport.node.create_client(
+        SetParametersAtomically,
+        "hardware/set_parameters_atomically",
+        callback_group=transport.group,
+    )
+    try:
+        request = SetParametersAtomically.Request(
+            parameters=[
+                Parameter(k, Parameter.Type.DOUBLE_ARRAY, v).to_parameter_msg()
+                for k, v in changes.items()
+            ]
+        )
+        result = transport.call(client, request).result
+        if not result.successful:
+            raise RuntimeError("hardware admission rejected: " + result.reason)
+        return identifier
+    finally:
+        transport.node.destroy_client(client)
+
+
+def authorize_enable(transport, enabled, *, valid_until=None):
+    if type(enabled) is not bool:
+        raise ValueError("enabled must be boolean")
+    return _authorize(transport, ENABLE if enabled else DISABLE, [0.0] * 4, valid_until)
+
+
+def authorize_attach(transport, snapshot, cancel_epoch):
+    return _authorize(
+        transport,
+        ATTACH,
+        m.checked(snapshot["positions"]),
+        cancel_epoch=cancel_epoch,
+        source=(snapshot["feedback_generation"], snapshot["takeover_generation"]),
+    )
+
+
+def authorize_recovery(transport):
+    """Explicit acknowledgement before clearing an interrupted session."""
+    return _authorize(transport, RECOVER, [0.0] * 4)
+
+
+def adopt_stop(transport, positions, *, valid_until, cancel_epoch):
+    return _authorize(
+        transport, ADOPT_STOP, m.checked(positions), valid_until, cancel_epoch=cancel_epoch
+    )
+
+
+def authorize_target(
+    transport, positions, *, valid_until=None, wide_axis=None, speed_j=None, cancel_epoch=None
+):
+    operation = MOVE
+    if wide_axis is not None or speed_j is not None:
+        if type(wide_axis) is not int or type(speed_j) is not int:
+            raise ValueError("Single-axis motion requires an axis and speed")
+        operation = wide_axis * 100 + speed_j
+        if WIDE.get(operation) != (wide_axis, speed_j):
+            raise ValueError("Unknown M1 Pro axis or speed")
+    return _authorize(
+        transport, operation, m.checked(positions), valid_until, cancel_epoch=cancel_epoch
+    )

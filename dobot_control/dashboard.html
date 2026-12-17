@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>M1 Pro · 机器人控制台</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/web_assets/style.css" />
+    <script type="importmap">
+      { "imports": { "three": "/web_assets/three.module.min.js" } }
+    </script>
+    <script type="module" src="/web_assets/app.js"></script>
+  </head>
+  <body>
+    <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <symbol id="i-control" viewBox="0 0 24 24">
+        <path
+          d="M3 21h12M5 21v-4h8v4M7 17l-2-7 5-4 6 3m1.5 3L12 10l-2.5 2 1 5M20 11v4l2 2-2 2m-1-4-2 2 1 2"
+        />
+        <circle cx="6" cy="8" r="3" />
+        <circle cx="18" cy="10" r="2.5" />
+      </symbol>
+      <symbol id="i-frames" viewBox="0 0 24 24">
+        <path d="M5 4v15h15M5 19 19 5M2 7l3-3 3 3m9 9 3 3-3 3M14 5h5v5" />
+      </symbol>
+      <symbol id="i-params" viewBox="0 0 24 24">
+        <path d="M3 6h7m5 0h6M3 12h2m5 0h11M3 18h11m5 0h2" />
+        <circle cx="12.5" cy="6" r="2.3" />
+        <circle cx="7.5" cy="12" r="2.3" />
+        <circle cx="16.5" cy="18" r="2.3" />
+      </symbol>
+      <symbol id="i-calibration" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8" />
+        <circle cx="12" cy="12" r="3" />
+        <path d="M12 1v5m11 6h-5M12 23v-5M1 12h5" />
+      </symbol>
+      <symbol id="i-diag" viewBox="0 0 24 24">
+        <path
+          d="M4 4h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2M8 22h8M5 12h3l2-4 3 7 2-4h4"
+        />
+      </symbol>
+      <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2 6M4 5v6h6" /></symbol>
+      <symbol id="i-fit" viewBox="0 0 24 24">
+        <path d="M3 9V3h6M15 3h6v6M3 15v6h6m6 0h6v-6" />
+        <circle cx="12" cy="12" r="3" />
+      </symbol>
+      <symbol id="i-box" viewBox="0 0 24 24">
+        <path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10" />
+      </symbol>
+      <symbol id="i-path" viewBox="0 0 24 24">
+        <path d="M7 17h9a3 3 0 1 0 0-6H8a3 3 0 1 1 0-6h9" />
+        <circle cx="5" cy="17" r="2" />
+        <circle cx="19" cy="5" r="2" />
+      </symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24">
+        <path d="M3 3h18v18H3zM9 3v18M15 3v18M3 9h18M3 15h18" />
+      </symbol>
+      <symbol id="i-expand" viewBox="0 0 24 24">
+        <path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6M3 3l6 6m6 6 6 6M3 21l6-6m6-6 6-6" />
+      </symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v9M7 5a9 9 0 1 0 10 0" /></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24">
+        <rect x="4.5" y="10" width="15" height="11" rx="2" />
+        <path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3" />
+      </symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8z" fill="currentColor" /></symbol>
+      <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M1 12h5l4-9 4 18 3-9h6" /></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 14v6h18v-6" /></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 6v6l4 2" />
+      </symbol>
+      <symbol id="i-help" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3v.1" />
+      </symbol>
+    </svg>
+    <aside class="rail">
+      <div class="emblem" title="DOBOT M1 Pro">
+        <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round">
+          <path d="M6 29V11l14-7 14 7v18l-14 7zM6 11l14 7 14-7M20 18v18" />
+          <path stroke="#55ccff" d="m13 7.5 14 7v8" />
+        </svg>
+      </div>
+      <nav aria-label="控制台功能">
+        <a href="#control" data-tab="control" aria-current="page"
+          ><svg><use href="#i-control" /></svg>运动控制</a
+        >
+        <a href="#frames" data-tab="frames"
+          ><svg><use href="#i-frames" /></svg>工具坐标</a
+        >
+        <a href="#parameters" data-tab="parameters"
+          ><svg><use href="#i-params" /></svg>参数设置</a
+        >
+        <a href="#calibration" data-tab="calibration"
+          ><svg><use href="#i-calibration" /></svg>标定工作台</a
+        >
+        <a href="#diagnostics" data-tab="diagnostics"
+          ><svg><use href="#i-diag" /></svg>诊断调试</a
+        >
+      </nav>
+      <button class="help" id="help" title="操作说明">
+        <svg><use href="#i-help" /></svg>使用帮助
+      </button>
+    </aside>
+
+    <header>
+      <div class="identity">
+        <strong>M1 <span>Pro</span></strong
+        ><span id="source" class="pill">连接中</span>
+      </div>
+      <div class="connection">
+        <i class="light" id="light"></i><span id="connection">等待反馈</span>
+        <span class="age"
+          ><svg><use href="#i-clock" /></svg><span id="age">—</span></span
+        >
+      </div>
+      <div class="drive-status" aria-label="控制器监视">
+        <a href="#frames" id="frame-brief" title="查看用户与工具坐标系">坐标 —</a>
+        <span id="ratio-brief" title="固件全局速率，不是单条指令的速度">倍率 —</span>
+        <a href="#diagnostics" id="alarm-brief" title="查看报警和运行日志">诊断日志</a>
+      </div>
+      <div class="actions">
+        <button class="primary" id="enable" disabled>
+          <svg><use href="#i-power" /></svg><span>使能仿真</span>
+        </button>
+        <button id="disable" hidden disabled>
+          <svg><use href="#i-power" /></svg>失能
+        </button>
+        <button id="stop" class="stop" disabled title="取消当前运动并保持，快捷键 Esc"><i></i>停止</button>
+      </div>
+    </header>
+    <main>
+      <div class="visuals">
+        <section class="stage card" id="viewer">
+          <div class="stage-head">
+            <h2>
+              <svg><use href="#i-box" /></svg>三维视图
+            </h2>
+            <div class="views segmented" aria-label="相机视角">
+              <button data-view="iso" aria-pressed="true">等轴</button><button data-view="top">俯视</button>
+              <button data-view="front">正视</button><button data-view="side">侧视</button>
+            </div>
+            <button class="icon" id="expand" title="展开三维视图" aria-label="展开三维视图">
+              <svg><use href="#i-expand" /></svg>
+            </button>
+          </div>
+          <div id="scene">
+            <canvas id="arm" aria-label="机械臂实测三维姿态，可拖动旋转、滚轮缩放"></canvas>
+            <div id="scene-status">正在加载模型</div>
+            <div id="labels"></div>
+            <div class="view-tools">
+              <button class="icon" id="reset-view" aria-label="重置视角" title="重置视角">
+                <svg><use href="#i-fit" /></svg>
+              </button>
+              <button
+                class="icon"
+                id="toggle-axes"
+                aria-pressed="true"
+                aria-label="坐标轴"
+                title="显示坐标轴"
+              >
+                <svg><use href="#i-frames" /></svg>
+              </button>
+              <button
+                class="icon"
+                id="toggle-trail"
+                aria-pressed="true"
+                aria-label="末端轨迹"
+                title="末端轨迹"
+              >
+                <svg><use href="#i-path" /></svg>
+              </button>
+              <button
+                class="icon"
+                id="toggle-workspace"
+                aria-pressed="false"
+                aria-label="名义工作空间"
+                title="名义工作空间"
+              >
+                <svg><use href="#i-grid" /></svg>
+              </button>
+            </div>
+            <div class="scene-foot">
+              <span id="model-status">模型待加载</span><button id="clear-trail" class="link">清除轨迹</button>
+            </div>
+            <div id="target-note" hidden>虚线为目标预览</div>
+            <canvas id="triad" width="152" height="152" aria-hidden="true"></canvas>
+          </div>
+          <div class="pose-strip">
+            <div class="pose-title"><strong>TCP 位姿</strong><small id="tcp-name">基座坐标系</small></div>
+            <div>
+              <small><i class="x"></i>X</small><output id="tcp-x">—</output> mm
+            </div>
+            <div>
+              <small><i class="y"></i>Y</small><output id="tcp-y">—</output> mm
+            </div>
+            <div>
+              <small><i class="z"></i>Z</small><output id="tcp-z">—</output> mm
+            </div>
+            <div><small>R</small><output id="tcp-r">—</output> °</div>
+          </div>
+        </section>
+
+        <section class="telemetry card">
+          <div class="line">
+            <h2>
+              <svg><use href="#i-pulse" /></svg>实时趋势
+            </h2>
+            <select id="signal" aria-label="趋势数据">
+              <option value="positions">关节位置</option>
+              <option value="velocities">关节速度</option>
+              <option value="tracking">跟随误差</option>
+              <option value="tcp_pose">TCP 位姿</option>
+            </select>
+            <select id="channel" aria-label="趋势通道"></select>
+            <select id="window" aria-label="时间窗">
+              <option value="10">10 秒</option>
+              <option value="30">30 秒</option>
+              <option value="60">60 秒</option>
+            </select>
+            <button id="freeze" class="link">冻结图表</button>
+            <button id="export-data" class="icon" aria-label="导出曲线 CSV" title="导出曲线 CSV">
+              <svg><use href="#i-download" /></svg>
+            </button>
+          </div>
+          <div class="plot"><canvas id="plot" aria-label="实测与目标历史曲线"></canvas></div>
+          <div class="legend">
+            <span><i></i>实测 <b id="actual-value">—</b></span
+            ><span id="target-legend"><i></i>目标 <b id="target-value">—</b></span
+            ><span id="range-value">等待采样</span>
+          </div>
+        </section>
+      </div>
+      <section class="workbench card">
+        <div class="panel-head">
+          <h1 id="section-title">运动控制</h1>
+          <span id="mode" class="pill">等待状态</span>
+        </div>
+        <div id="warning" class="callout alert" role="alert" hidden></div>
+        <div class="panels">
+          <div id="stop-review" class="callout" hidden>
+            <strong>核对失能停点</strong>
+            <p id="stop-coordinates"></p>
+            <p>请核对实物和四轴读数，确认故障已排除。采用停点只更新精调基准，不使能或续跑。</p>
+            <button id="adopt-stop" class="link" disabled>核对并采用停点</button>
+          </div>
+          <div data-panel="control" id="control">
+            <div class="segmented control-tabs" aria-label="运动类型">
+              <button data-motion="joint" aria-pressed="true">关节</button
+              ><button data-motion="tcp">笛卡尔</button><button data-motion="path">轨迹</button>
+              <button id="rehearsal-tab" data-motion="rehearsal" hidden>预演</button>
+            </div>
+            <div id="joint-mode" class="line" hidden>
+              <h3>关节模式</h3>
+              <span class="spacer"></span>
+              <div class="segmented" role="group" aria-label="关节操作范围">
+                <button id="joint-fine" aria-pressed="true">精调</button>
+                <button id="joint-wide" aria-pressed="false">大行程</button>
+              </div>
+            </div>
+            <div data-action-panel="joint">
+              <div class="line section-heading">
+                <h3>关节点动</h3>
+                <span class="spacer"></span>
+                <label
+                  >步长
+                  <select id="step" aria-label="点动步长">
+                    <option>0.1</option>
+                    <option>0.5</option>
+                    <option selected>1</option>
+                    <option>2</option>
+                    <option>5</option>
+                  </select></label
+                >
+                <small>° / mm</small>
+              </div>
+              <div id="rows"></div>
+              <div class="line section-heading">
+                <h3>关节目标</h3>
+                <span class="spacer"></span><button class="link" id="copy-joints">同步当前位置</button>
+              </div>
+              <div class="vector" id="joint-target"></div>
+              <div id="target-issue" class="hint" role="status" hidden></div>
+              <div id="limits-note" class="hint"></div>
+              <div class="line duration">
+                <label for="duration">运动时长（0 自动）</label
+                ><input
+                  id="duration"
+                  type="number"
+                  min="0"
+                  max="120"
+                  step="any"
+                  value="0"
+                  aria-label="运动时长（秒）"
+                /><small>s</small>
+              </div>
+              <button class="primary full" id="movej" data-command="movej">
+                <svg><use href="#i-play" /></svg>执行关节目标
+              </button>
+            </div>
+            <div data-action-panel="wide" hidden>
+              <p class="hint" id="wide-workspace"></p>
+              <div id="wide-axes" role="group" aria-label="选择运动关节">
+                <button id="wide-axis-1" aria-pressed="false"><b>J1</b>大臂</button>
+                <button id="wide-axis-2" aria-pressed="false"><b>J2</b>小臂</button>
+                <button id="wide-axis-3" aria-pressed="true"><b>J3</b>升降</button>
+                <button id="wide-axis-4" aria-pressed="false"><b>J4</b>腕部</button>
+              </div>
+              <div class="wide-values">
+                <div><small>当前实测</small><output id="wide-live">—</output></div>
+                <div><small id="wide-origin-label">使能起点</small><output id="wide-origin">—</output></div>
+                <div><small>目标偏移</small><output id="wide-distance">—</output></div>
+              </div>
+              <div class="line section-heading">
+                <h3><label id="wide-label" for="wide-target">J3 目标 / mm</label></h3>
+                <span class="spacer"></span>
+                <button id="wide-current" class="link">同步当前</button>
+                <button id="wide-anchor" class="link" title="只填入本次使能起点">填入起点</button>
+              </div>
+              <div class="line wide-editor">
+                <button id="wide-minus" class="jog" aria-label="减小预览目标">−</button>
+                <input type="number" id="wide-target" step="any" autocomplete="off" required />
+                <button id="wide-plus" class="jog" aria-label="增大预览目标">+</button>
+                <label
+                  >步长
+                  <select id="wide-step" aria-label="大行程预览步长">
+                    <option>1</option>
+                    <option selected>5</option>
+                    <option>10</option>
+                    <option>20</option>
+                  </select>
+                </label>
+              </div>
+              <div class="wide-slider">
+                <input type="range" id="wide-slider" step="any" aria-labelledby="wide-label" />
+                <div class="line">
+                  <output id="wide-lower">—</output><span class="spacer"></span>
+                  <output id="wide-upper">—</output>
+                </div>
+              </div>
+              <div id="wide-ratios" class="line">
+                <label id="wide-speed-field" hidden>指令速度
+                  <select id="wide-speed" aria-label="大行程指令速度">
+                    <option value="">按方向</option>
+                  </select>
+                </label>
+                <span id="wide-speed-note"></span>
+              </div>
+              <div id="wide-tracking" hidden>
+                <div class="line">
+                  <span id="wide-phase">等待执行</span><span class="spacer"></span>
+                  <output id="wide-percent">—</output>
+                </div>
+                <progress id="wide-progress" max="100" value="0" aria-label="当前运动进度"></progress>
+              </div>
+              <button class="primary full" id="wide-execute" disabled>
+                <svg><use href="#i-play" /></svg><span>执行 J3 目标</span>
+              </button>
+              <div id="wide-issue" class="hint" role="status" hidden></div>
+              <div id="wide-observation" class="hint">
+                <div id="wide-outcome"></div>
+                <div id="wide-measured"></div>
+              </div>
+              <p class="hint">仅移动所选轴。拖动、输入和加减按钮只做预览，点击执行后才移动。</p>
+            </div>
+            <div data-action-panel="tcp" hidden>
+              <div class="line section-heading">
+                <h3>TCP 目标</h3>
+                <span class="spacer"></span><button class="link" id="copy-pose">同步当前位姿</button>
+              </div>
+              <div id="cart-target" class="vector"></div>
+              <div class="row">
+                <label
+                  >路径类型<select id="cart-mode">
+                    <option value="movel">直线 MoveL</option>
+                    <option value="movec">圆弧 MoveC</option>
+                  </select></label
+                >
+                <label
+                  >参考坐标<select id="cart-frame">
+                    <option value="base">基座</option>
+                    <option value="reference">参考系</option>
+                  </select></label
+                >
+              </div>
+              <div id="arc" hidden>
+                <div class="line section-heading">
+                  <h3>圆弧经过点</h3>
+                  <span class="spacer"></span><button class="link" id="copy-via">同步当前位姿</button>
+                </div>
+                <div id="via" class="vector"></div>
+              </div>
+              <div class="line duration">
+                <label for="cart-duration">运动时长</label
+                ><input id="cart-duration" type="number" min="0.1" max="120" step="any" value="2" /><small
+                  >s</small
+                >
+              </div>
+              <button id="cart-preview" class="full">预检直线路径</button>
+              <button class="primary full" id="execute-cart">
+                <svg><use href="#i-play" /></svg>执行 TCP 目标
+              </button>
+              <div id="jog-tcp">
+                <div class="line section-heading">
+                  <h3>按住点动</h3>
+                  <span class="spacer"></span
+                  ><select id="twist-frame" aria-label="点动坐标系">
+                    <option value="base">基座</option>
+                    <option value="tool">工具</option>
+                  </select>
+                </div>
+                <div class="hint">松开即停止发送。平移 5 mm/s，旋转 3°/s。</div>
+                <div id="twists"></div>
+              </div>
+              <p id="cart-availability" class="hint"></p>
+            </div>
+            <div data-action-panel="rehearsal" hidden>
+              <div class="line section-heading">
+                <h3>路径预演</h3><span class="spacer"></span>
+                <span class="pill" id="preview-kind">只读 · 不执行</span>
+              </div>
+              <details id="flange-picker" hidden>
+                <summary>按法兰位置选关节姿态</summary>
+                <p class="hint">基座坐标系 · 法兰中心，不含工具偏移。相同位置和朝向可能对应不同肘位或腕部圈数。</p>
+                <div class="vector" id="flange-input"></div>
+                <div class="row">
+                  <button id="flange-live">填入当前法兰</button>
+                  <button id="flange-solve">查找姿态</button>
+                </div>
+                <div id="flange-options" role="status"></div>
+              </details>
+              <div class="line"><strong>目标关节</strong><span class="spacer"></span>
+                <button class="link" id="preview-live">填入实测值</button></div>
+              <div class="vector" id="preview-joints"></div>
+              <div class="row"><button id="preview-add">添加点位</button>
+                <button id="preview-check" class="primary">检查路径</button></div>
+              <div class="line section-heading">
+                <h3 id="preview-count">点位列表</h3><span class="spacer"></span>
+                <button class="link" id="preview-clear">清空</button></div>
+              <div id="preview-points"></div>
+              <div id="preview-summary" role="status"></div>
+              <div id="preview-player" hidden>
+                <div class="line"><button id="preview-play">播放</button>
+                  <input type="range" aria-label="预演进度" id="preview-scrub" min="0" step="1" />
+                  <output id="preview-index"></output></div>
+                <output id="preview-pose"></output>
+              </div>
+              <p class="hint">从实测位置开始，按关节插值显示。检查裸机小臂、腕部与立柱、升降座的几何包络，不包含工具、线缆和外部环境。预演不授权运动。</p>
+            </div>
+            <div data-action-panel="path" hidden>
+              <div class="line section-heading">
+                <h3>关节路点</h3>
+                <span class="spacer"></span><button id="clear-points" class="link">清空</button>
+              </div>
+              <p class="hint">可先在关节页调整目标，再添加路点。每段时长独立设置，整条轨迹最多 120 秒。</p>
+              <div class="line duration">
+                <label for="segment-time">分段时长</label
+                ><input type="number" id="segment-time" value="2" min=".1" max="120" step="any" /><small
+                  >s</small
+                >
+              </div>
+              <div class="row">
+                <button id="record">记录当前位置</button><button id="record-draft">添加关节目标</button>
+              </div>
+              <div id="waypoints"></div>
+              <button class="primary full" id="execute-path" data-command="trajectory">
+                <svg><use href="#i-play" /></svg>执行轨迹
+              </button>
+              <p class="hint" id="path-availability"></p>
+            </div>
+          </div>
+          <div data-panel="frames" hidden>
+            <div class="line section-heading">
+              <h3>工具中心点</h3>
+              <span class="spacer"></span><button class="link" id="frames-read">重新读取</button>
+            </div>
+            <div id="frames-status" class="hint"></div>
+            <div id="named-tcp" hidden>
+              <div class="row">
+                <label>工具列表<select id="tool-select"></select></label
+                ><button id="activate-tool">切换工具</button>
+              </div>
+              <label>工具名称<input id="tool-name" placeholder="例如 probe" maxlength="64" /></label>
+            </div>
+            <div id="tool-pose" class="vector"></div>
+            <p class="hint">相对于法兰。X、Y、Z 用毫米表示，R 为绕 Z 轴的角度。</p>
+            <button class="primary full" id="apply-tool">应用工具坐标</button>
+            <hr />
+            <h3>参考坐标系</h3>
+            <div id="reference-pose" class="vector"></div>
+            <p class="hint">参考系相对基座的位姿。应用后同步刷新 TCP 显示，不指令关节运动。</p>
+            <button id="apply-reference" class="primary full">应用参考坐标</button>
+            <button id="frames-export" class="full">导出坐标配置</button>
+          </div>
+          <div data-panel="parameters" hidden>
+            <div class="line section-heading">
+              <h3>运行参数</h3>
+              <span class="spacer"></span><button class="link" id="settings-read">重新读取</button>
+            </div>
+            <p class="hint" id="settings-status"></p>
+            <form id="settings-form">
+              <div id="settings"></div>
+              <button class="primary full" id="settings-apply" type="submit">应用参数</button>
+            </form>
+            <hr />
+            <h3>参数快照</h3>
+            <div class="row">
+              <label>快照名<input id="profile-name" maxlength="64" placeholder="例如 bench_01" /></label
+              ><button id="save-profile">保存当前值</button>
+            </div>
+            <div class="row">
+              <label>已保存<select id="profiles"></select></label
+              ><button id="restore-profile">恢复快照</button>
+            </div>
+            <button class="full" id="export-settings">导出参数 JSON</button>
+          </div>
+          <div data-panel="calibration" id="calibration" hidden></div>
+          <div data-panel="diagnostics" id="diagnostics" hidden></div>
+        </div>
+        <div id="read-only" class="callout" hidden></div>
+        <div id="result" role="status" aria-live="polite">正在连接控制器</div>
+        <div class="panel-foot"><span id="command-state">等待状态</span><span id="engine">—</span></div>
+      </section>
+    </main>
+    <dialog id="confirm-stop-reference">
+      <form method="dialog">
+        <h2>采用实测停点</h2>
+        <p id="review-positions"></p>
+        <p>确认已核对现场位置并排除故障。只更新精调基准，原动作保持中止，后续需单独使能。</p>
+        <div class="row">
+          <button id="stop-during-review" class="stop" type="button">停止</button>
+          <button value="cancel" autofocus>取消</button>
+          <button value="adopt" id="accept-stop-reference" class="primary">确认采用</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="confirm">
+      <form method="dialog">
+        <h2>真机使能确认</h2>
+        <p>将为现场 M1 Pro 接通驱动。确认机器人身份、负载、工具和工作范围，并确保现场停止装置可用。</p>
+        <label class="check"
+          ><input type="checkbox" id="confirm-workspace" />已检查工作区，确认可安全使能</label
+        >
+        <div class="row">
+          <button value="cancel">取消</button
+          ><button value="enable" id="confirm-enable" class="primary" disabled>确认使能真机</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="guide">
+      <form method="dialog">
+        <h2>操作说明</h2>
+        <h3>查看姿态</h3>
+        <p>
+          左键旋转，右键平移，滚轮缩放。点击侧边按钮可切换坐标轴、轨迹和名义工作范围。工作范围不包含碰撞检测。
+        </p>
+        <h3>运动与停止</h3>
+        <p>
+          先确认页面标识为仿真或真机。点动按钮按指定步长执行一次；拖动滑块只预览，确认目标后再执行。Esc
+          等同于“停止”，取消并保持，不能替代现场急停。
+        </p>
+        <p id="wide-guide" hidden>
+          大行程模式每次只移动一个关节。先选轴，再用滑块、目标框或加减按钮预览。
+          「填入起点」只修改草稿；核对目标和运动空间后点击执行。运动中可随时用顶部停止按钮或 Esc 中止。
+        </p>
+        <h3>工具与标定</h3>
+        <p>
+          四轴 SCARA 只支持平移和绕 Z
+          轴旋转。位置用毫米，角度用度。标定采样不发起运动，应用候选需单独确认。标定前应备份当前参数和坐标。
+        </p>
+        <button class="primary full">知道了</button>
+      </form>
+    </dialog>
+  </body>
+</html>

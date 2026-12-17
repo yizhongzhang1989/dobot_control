@@ -1,0 +1,266 @@
+"""Application contract tests. No ROS transport thread, firmware or network."""
+
+import threading
+import time
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+from robot_application_toolkit.check import validate_snapshot
+
+from dobot_control import model as m
+from dobot_control.controller import Controller
+from dobot_control.frames import FrameModel
+from dobot_control.ros2_hardware import Backend
+
+
+class SimTransport:
+    namespace = "/test"
+    trajectory_controller = "joint_trajectory_controller"
+    position_controller = "forward_position_controller"
+
+    def __init__(self):
+        self.device = Backend(dict(backend="sim"))
+        self.selected = None
+        self.goal = Future()
+        self.lose_hold = False
+
+    def read(self):
+        data = self.device.read()
+        return dict(
+            data,
+            driver_monotonic=time.monotonic(),
+            ros2_control={"armed": self.device.armed, "claimed": bool(self.selected)},
+        )
+
+    def select(self, name=None):
+        self.selected = name
+
+    def set_enabled(self, enable):
+        self.device.enable(enable)
+
+    def watchdog(self, enabled):
+        self.watched = enabled
+
+    def hold(self):
+        if self.lose_hold:
+            raise RuntimeError("no acknowledgement")
+        self.selected = None
+        self.device.stop()
+
+    def trajectory(self, plan, *_):
+        self.plan = plan
+        self.goal = Future()
+        return None, self.goal
+
+    def position(self, goal):
+        self.device.command(goal)
+
+
+@pytest.fixture
+def controller(tmp_path):
+    c = Controller(SimTransport(), FrameModel(), root=tmp_path)
+    yield c
+    c.close()
+
+
+@pytest.mark.parametrize("blocked", ["select", "authorize"])
+def test_slow_admission_allows_read_and_stop_without_late_publish(tmp_path, monkeypatch, blocked):
+    from dobot_control import admission
+
+    marker = tmp_path / "cancel"
+    marker.touch()
+    monkeypatch.setenv(admission.CANCEL_ENV, str(marker))
+    entered, resume = threading.Event(), threading.Event()
+    writes = []
+
+    def delay():
+        entered.set()
+        assert resume.wait(2)
+
+    class Transport(SimTransport):
+        publisher = SimpleNamespace(get_subscription_count=lambda: 1)
+
+        def read(self):
+            s = super().read()
+            s["ros2_control"]["verified_stop_recovery"] = True
+            return dict(s, backend="hardware", firmware_input="idle")
+
+        def select(self, name=None):
+            if name and blocked == "select":
+                delay()
+            if self.device.armed:
+                super().select(name)
+
+        def position(self, q):
+            writes.append(q)
+
+    def authorize(*args, cancel_epoch, **kwargs):
+        assert cancel_epoch == 0
+        if blocked == "authorize":
+            delay()
+        return 77
+
+    monkeypatch.setattr(admission, "authorize_target", authorize)
+    monkeypatch.setattr(admission, "authorize_enable", lambda *a, **kw: None)
+    c = Controller(Transport(), FrameModel(), root=tmp_path, backend="hardware", allow_motion=True)
+    try:
+        start = c.enable()["positions"]
+        goal = start.copy()
+        goal[2] += 0.001
+        motion = c.movej(goal)
+        assert entered.wait(1)
+        assert c.state()["motion"]["id"] == motion["id"]
+        assert not c.stop()["stop_unconfirmed"]
+        assert c.motion(motion["id"])["status"] == "cancelled"
+        assert c._dispatch_thread.is_alive()
+        with pytest.raises(RuntimeError, match="handoff"):
+            c.enable()
+        resume.set()
+        c._dispatch_thread.join(1)
+        assert not c._dispatch_thread.is_alive() and not writes
+    finally:
+        resume.set()
+        c.close()
+
+
+@pytest.mark.parametrize(
+    "q", [[0.3, -1, 0.081, 2.0], [-0.5, 0.8, 0.06, -4.0], [0.2, 0.9, 0.15, 5.9]]
+)
+def test_scara_ik_tracks_elbow_and_wrap(q):
+    assert m.ik(m.fk(q), q) == pytest.approx(q)
+
+
+def test_bad_pose():
+    with pytest.raises(ValueError):
+        m.ik(m.pose(0.45, 0.0, 0.12, 0.0), [0.0, 0.9, 0.12, 0.0])
+    with pytest.raises(ValueError):
+        m.xyzr(dict(position=[0.0, 0.0, 0.0], orientation=[0.5, 0.0, 0.0, 1.0]))
+
+
+@pytest.mark.parametrize(
+    "bad", [[0.0, 1.0, 7.0, 0.0], [0.0, float("nan"), 0.1, 0.0], [True, 0.0, 0.1, 0.0], [0.0] * 6]
+)
+def test_reject_invalid_joint_commands(bad, controller):
+    c = controller
+    c.enable()
+    with pytest.raises(ValueError):
+        c.movej(bad)
+    assert c.state()["motion"] is None
+
+
+def test_shared_producers_serialize_motion_and_stop_is_global(controller):
+    c = controller
+    assert not validate_snapshot(c.info(), c.state())
+    assert "shared_commands" in c.info()["capabilities"]
+    assert "control_lease" not in c.state()
+    with pytest.raises(RuntimeError):
+        c.movej([0.08, 0.8, 0.12, 0.0])
+    c.enable()
+    task = c.movej([0.08, 0.8, 0.12, 0.0], 0.7)
+    with pytest.raises(RuntimeError):
+        c.movej([0.07, 0.8, 0.12, 0.0])
+    c.stop()
+    assert c.motion(task["id"])["status"] == "cancelled"
+    assert not c.state()["command_ready"]
+    with pytest.raises(RuntimeError):
+        c.movej([0.07, 0.8, 0.12, 0.0])
+    assert c.enable()["command_ready"]
+
+
+def test_action_result_alone_is_not_measured_success(controller):
+    c = controller
+    c.enable()
+    task = c.movej([0.05, 0.8, 0.12, 0.0], 0.4)
+    c.transport.goal.set_result(SimpleNamespace(status=4, result=SimpleNamespace(error_code=0)))
+    c._tick(time.monotonic() + 0.5, 0.01)
+    assert c.motion(task["id"])["status"] == "running"
+    c._tick(time.monotonic() + 4, 0.01)
+    assert c.motion(task["id"])["status"] == "aborted"
+    assert c.state()["recovery_required"] and not c.state()["command_ready"]
+
+
+def test_stream_watchdog_and_bad_frames(controller):
+    c = controller
+    c.enable()
+    with pytest.raises(ValueError):
+        c.servo_twist([0.0, 0.0, 0.0], [0.001, 0.0, 0.0])
+    c.servo_twist([0.0, 0.0, 0.003], [0.0, 0.0, 0.0], "tool")
+    now = time.monotonic()
+    c._tick(now, 0.01)
+    assert c.transport.device.reference[2] > 0.12
+    c._tick(now + 0.21, 0.01)
+    assert not c.state()["streaming"] and not c.transport.selected
+    ref = c.transport.device.reference[:]
+    c._tick(now + 0.3, 0.01)
+    assert c.transport.device.reference == ref
+
+
+def test_failed_stop_and_explicit_recovery(controller):
+    c = controller
+    c.enable()
+    task = c.movej([0.1, 0.8, 0.12, 0.0], duration=0.6)
+    c.transport.lose_hold = True
+    with pytest.raises(RuntimeError):
+        c.stop()
+    assert c.motion(task["id"])["status"] == "aborted"
+    assert c.state()["stop_unconfirmed"]
+    with pytest.raises(RuntimeError):
+        c.enable()
+    c.transport.lose_hold = False
+    c.stop()
+    c.enable()
+    assert not c.state()["motion"] and not c.state()["recovery_required"]
+
+
+def test_profile_guards_and_meaningful_planning_limits(controller):
+    c = controller
+    with pytest.raises(ValueError):
+        c.save_settings("../bad")
+    c.save_settings("initial")
+    assert c.load_settings("initial")["frames"]["tcp"]["active"] == "flange"
+    c.configure_settings({"motion.joint_velocity_limits": [0.2, 0.2, 0.002, 0.3]}, revision=0)
+    with pytest.raises(RuntimeError):
+        c.configure_settings({"motion.linear_speed": 0.03}, revision=0)
+    c.enable()
+    with pytest.raises(RuntimeError):
+        c.configure_settings({"motion.linear_speed": 0.03}, revision=1)
+    with pytest.raises(ValueError):
+        c.movej([0.0, 0.8, 0.125, 0.0], duration=0.5)
+    task = c.movej([0.0, 0.8, 0.125, 0.0])
+    assert task["duration"] >= 4.68
+
+
+def test_named_tcp_revision_and_readonly_snapshot(controller):
+    c = controller
+    original = c.state()["tcp_pose"]["position"]
+    frames = c.configure_frames(tool=m.pose(0, 0, 0.02, 0.0), revision=0)
+    assert frames["revision"] == 1
+    assert c.state()["tcp_pose"]["position"][2] == pytest.approx(original[2] + 0.02)
+    with pytest.raises(RuntimeError):
+        c.configure_frames(reference=m.pose(0.01, 0.02, 0.03, 0.0), revision=0)
+    assert c.state()["positions"] == [0.0, 0.8, 0.12, 0.0]
+
+
+@pytest.mark.parametrize("connected,age", [(True, 0.03), (False, 0.4), (True, 0.25)])
+def test_web_switch_reads_pinned_snapshot_and_never_reuses_stale_state(connected, age):
+    from dobot_control.web import _feedback
+
+    class Client:
+        server_instance = "robot"
+
+        def state(self):
+            raise RuntimeError("ROS robot state is missing, invalid or stale")
+
+        def query_state(self):
+            return dict(connected=connected, feedback_age=age, instance_id="robot")
+
+    if connected and age >= 0.2:
+        with pytest.raises(RuntimeError, match="stale"):
+            _feedback(Client())
+    else:
+        assert _feedback(Client()) == Client().query_state()
+    unbound = Client()
+    unbound.server_instance = None
+    with pytest.raises(RuntimeError, match="missing"):
+        _feedback(unbound)

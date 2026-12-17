@@ -1,0 +1,4 @@
+Three.js 0.169.0 (MIT), https://registry.npmjs.org/three/-/three-0.169.0.tgz
+Unmodified distribution: build/three.module.min.js and examples/jsm/controls/OrbitControls.js.
+Integrity: sha512-Ed906MA3dR4TS5riErd4QBsRGPcx+HBDX2O5yYE5GqJeFQTPU+M56Va/f/Oph9X7uZo3W3o4l2ZhBZ6f6qUv0w==
+See LICENSE-three.txt. Model visual detailing is original and for illustration only.

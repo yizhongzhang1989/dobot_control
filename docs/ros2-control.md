@@ -1,0 +1,229 @@
+# M1 Pro 的 ros2_control 驱动
+
+独立工作空间需先构建工具库的 `robot_python_hardware`、`robot_application_toolkit` 及其消息依赖，
+并安装 Humble 的 `controller_manager`、`robot_state_publisher`、`joint_state_broadcaster`、
+`joint_trajectory_controller`、`forward_command_controller` 和 `tf2_ros`。工位构建通过子模块清单选择
+虚拟环境。显式指定 `python:=...` 时，解释器版本需与 ROS 内嵌 Python 的主、次版本一致。
+
+```bash
+ros2 launch dobot_control control.launch.py namespace:=/dobot backend:=sim dashboard_port:=8096
+ros2 control list_controllers -c /dobot/controller_manager
+ros2 topic echo /dobot/hardware/state --once
+```
+
+不指定网页端口时只启动控制服务。设备地址由 `host` 设置；硬件默认只读。
+启动、导入模块、查询反馈和浏览页面都不会使能。应用在工具库 `Ros2ControlTransport` 上注册
+ROS 服务、动作、参数和状态。网页和终端都是应用层的客户端，不直接访问机械臂。
+
+只读真机实例使用工具库插件的 `passive_observer` 能力，需同时构建
+`robot_python_hardware` 和本包。原控制端仍使能时，退出只读实例仅断开观察，
+不会请求物理停止或失能；此时直接调用底层停止服务也不会得到虚假的停稳确认。
+检查退出结果时须查看管理器日志中的硬件 `deactivate` 和 `shutdown`，仅凭
+launch 退出码为零无法确认硬件组件已正常关闭。
+
+## 同一实例的多个操作入口
+
+可写 M1 Pro 在 `info.capabilities` 声明 `shared_commands`。网页和 ROS 2 都通过
+`/<namespace>/control` 提交有回执的请求。使用 `RosRobotClient` 或 `M1RosClient`
+时直接调用 `enable()`、`movej(...)`、`stop()`、`disable()`。一次显式使能对所有入口
+生效。自建 ROS 请求先读取实例标识，`control_token` 留空；无需申请或保持客户端会话。
+旧客户端应删除 acquire、renew、release 调用。状态不再含 `control_lease`，使用
+`command_ready`、`motion`、`streaming` 和原动作编号判断进度。停止后必须重新使能。
+
+对于已由原厂软件或其他入口使能的真机，`external_power` 只说明驱动在 ROS 尚未接入时
+已经上电。连续 120 ms 的新鲜测量确认静止、设备空闲、工作区及故障检查通过后，
+应用状态可同时为 `attach_pending=true` 和 `command_ready=true`，此时各个可写入口可直接
+提交目标。此阶段 `ros2_control.armed` 仍为 false；查看页面、读取状态、无效目标均不会
+使能硬件。首次受理前使用只允许接入已使能设备的单次凭据，重新核对连接代次、点动代次、
+实测起点、固件查询和运动边界。期间若失能，拒绝该请求，不补发 EnableRobot 或原目标。
+已有工作区起点仍然有效；首次未建立起点时，预览使用实测位置，最终起点由驱动确认。
+主动停止后的 `stop_latched` 阻止自动恢复。只读页面、专用分级测速流程不参与首次运动接入。
+
+控制器拒绝并发离散目标，不排队、不覆盖在途目标。各页面按自己的动作编号核对终态，
+不能把另一页的最新动作当作本页结果。页面关闭、后台标签页限频或网络断开不会撤销
+已受理的离散动作。仿真连续输入仍有独立超时；ROS 主循环停止推进时，独立的心跳线程
+停止向管理器报活。物理接管、报警、失联、工作区、停止及显式恢复检查仍在后台执行。
+只读部署不能通过共享指令模式写入。升级时同时更新工具库、M1 后台和网页进程；
+已加载旧版控制服务的页面显示只读，刷新页面不会更新 ROS 进程。
+
+## 原生反馈通道
+
+硬件后端和独立测速采集器加载同一 C++17 扩展 `dobot_control._native`。Python 建立连接并
+管理重连。每条连接的 C++ 线程独立读取 30004，处理 TCP 分片，收齐一帧立即用单调时钟
+打点，校验 1440 字节头、机型、模式、时间、标志和有限值，解码关节、TCP、载荷和 IO。
+原始时间戳不变时逐字节检查整包；内容改变、时间倒退、接收超时和积压分别处理。
+线程用 8 帧有界队列向上层移交数据，积压溢出即报错，不丢弃中间帧继续控制。
+动作测速由接收线程按设备时间做三点中值及四间隔差分；结束后取出整个统计窗口。
+Python 负责授权、运动互锁、实测完成判定、停止与恢复，仍由原管理器调用，
+并非整套硬实时控制器。缺少扩展时驱动不会静默切回 Python 收包。
+
+状态字段 `feedback_backend=cpp` 表明实际使用原生接收器。`feedback_clock` 中
+`freeze_ms` 是当前连续重复的已观测时长，`max_freeze_ms` 为该连接最大值，
+`freeze_over_500ms` 标记是否有过超过 500 ms 的冻结，`freeze_faults` 按超时次数计数，
+`freeze_resumes` 统计恢复推进的次数。持续收到与上一帧逐字节相同的数据，按主机单调时间
+从最后一次新测量开始计时。每段独立计时，恰好 500 ms 不报错，超过才记为冻结故障。
+该规则覆盖只读、已使能空闲、微调和单轴大行程。短冻结不重连、不中止动作、不重发目标。
+恢复后重新累计到位所需的静止时间。长冻结即使在两次管理器读取之间结束，也能由计数变化识别。
+
+在管理器内部，`feedback_age` 表示最新完整包的年龄，`measurement_age` 是最后一次新测量的年龄。
+应用公开状态保留 `feedback_age` 的测量年龄语义，另有 `feedback_packet_age`、`feedback_frozen`。
+网页对新包的时效单独检查，不把 ROS 缓存或 HTTP 重读当作新包。包中断、同戳变值、源时间倒退、
+没有对应重复过程的跳时、网络积压、控制器报警、停止请求和失效的指令仍独立处理。
+
+在模块根目录编译独立 C++ 观察程序：
+
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra dobot_control/native/observe.cpp -o /tmp/m1_observe
+/tmp/m1_observe ROBOT_IPV4 600 > feedback.csv
+```
+
+该程序只读 30004，要求失能，不连接命令端口。遇首组重复后记录至下一帧推进或异常，
+退出码 2 表示时序故障；不超过 500 ms 的短重复仍返回 0，1 表示采集或身份检查失败。
+CSV 中 `identical` 是对先前完整包的字节比较，`arrival_ms` 是接收间隔。
+
+## 管理器负责什么
+
+- `robot_python_hardware/System` 在 `controller_manager` 内加载本包的 Python Backend，
+  按 125 Hz 请求四轴读写。该值是调度目标，不是硬实时保证，也不是固件网络指令发送频率。
+  两个位置控制器只能有一个占用四个 position 接口。启动时两者均 inactive。
+- `joint_state_broadcaster` 默认激活，原始主题是
+  `joint_state_broadcaster/joint_states`，按消息中的名字解释顺序。Humble 的原生顺序可能变化。
+  `joint_states` 是应用按 `joint1..joint4` 重排、剔除过期样本后的兼容入口。
+  第三关节是米，其余是弧度。真机原生 MActual 的第三轴单位未校准，不在兼容 JointState
+  中发布为牛顿。公开 `state` 的 `native_target_positions` 保留固件目标；
+  底层 `hardware/state.target_positions` 是插件最近持有的位置参考。
+- `robot_state_publisher` 从基座发布到法兰；活动 TCP 由应用通过
+  `flange → tcp` 动态 TF 发布。每个 namespace 使用独立的 frame 前缀。
+- 仿真通过 `joint_trajectory_controller/follow_joint_trajectory` 执行定时规划，
+  通过 `forward_position_controller/commands` 接受实时参考。可在静止时原子配置仿真速度
+  `hardware:simulation.velocity_limits`，每轴一个 DOUBLE，按 rad/s、rad/s、m/s、rad/s 排列。
+  仅仿真支持此驱动参数。
+
+## 不中断记录程序的结果查询
+
+网页在「诊断调试 → 本页最近一次运动」显示原动作编号、结果、推送中断与反馈过期次数。「本页动作时间线」与诊断 JSON 的 `motion_traces` 仅保留
+本页最近 20 次提交，每次至多 64 条事件；刷新页面前请导出。时间线不是持久化控制记录。
+即使状态流仍未恢复，诊断页也会显示按原编号查到的终态。控制器诊断暂时不可用时，
+「导出诊断」仍可保存本页动作时间线与事件，文件标有 `local_only: true`，不含控制器快照。
+对齐时间时，`time_ms` 和 `last_renew_ms` 是浏览器时钟，`source_ms` 来自设备，不能直接相减。
+
+如果网页已有受理编号，随后反馈中断，会在原实例上按该编号只读回查。
+回查不重发、不重新使能，也不覆盖后续停止操作的提示。原动作可能已到位，
+也可能被另一入口停止或因设备故障而中止；查看「原动作结果」区分两者。没有受理编号、实例变化或未能
+确认终态时保留结果未知。到位不等于当前仍可继续运动，页面断流也不证明实体已停止。
+
+批量试验时，已确认设备使能的调用方可以选择
+`submit_movej(positions, ...)` 或 `submit_wide_joint(axis, position, start_state=state, speed_j=ratio)`。
+它们沿用原运动接口的校验和控制事务，不会重发目标。
+每次调用返回独立回执，包含服务实例、该次写请求编号、动作编号（如已知）和错误原因；
+不会把预检或其他并发请求的编号当成运动编号。提交回执的状态：
+
+| 状态 | 含义 |
+|---|---|
+| `not_sent` | 本地校验、服务发现或预检失败，尚未发送动作请求 |
+| `rejected` | 服务明确拒绝了本次参数或目标 |
+| `accepted` | 已受理，仍需查询动作终态 |
+| `unknown` | 不能确定是否受理，保留原请求编号核对，不能据此补发 |
+
+将回执直接交给 `robot.wait_result(receipt, timeout=2.0)`。当受理应答丢失时，
+查询会使用该回执的请求编号找回原动作；若目标根本没有发送则直接返回 `not_sent`。
+在同一实例下保留原回执，后续只查询结果，测试程序可据此记录异常，
+转入停止确认或人工复核。返回结果不代表可以自动执行下一段。
+兼容入口 `movej()`、`move_wide_joint()` 继续保留原来的异常行为。
+
+`M1RosClient.wait_result()` 只查询已经提交的动作。
+使用同一个已绑定服务实例的客户端，传受理结果或动作 ID。示例仅观察：
+
+```python
+from dobot_control.client import M1RosClient
+
+with M1RosClient("/m1pro") as robot:
+    state = robot.query_state()
+    if state.get("last_motion"):
+        record = robot.wait_result(state["last_motion"]["id"], timeout=2.0)
+        print(record["status"], record["error"], record["interrupted_reads"])
+```
+
+如果动作受理应答丢失，且能确认原请求已提交，可在同一服务实例下，用
+`robot.wait_result(request_id=original_request_id, timeout=2.0)` 对照原事务记录。
+动作 ID 与 ROS 请求 ID 含义不同。必须保存**该次写入**的请求 ID；不要使用被其他读写
+覆盖的 `last_request_id`，也不要把尚未发送时遗留的旧 ID 当成本次请求。并发任务各自使用
+独立客户端作用域。查询不会覆盖提交客户端的请求编号。
+
+返回 `succeeded`、`aborted`、`cancelled`、`not_sent`、`rejected` 或 `unknown`，同时保留
+`motion_id`、`motion`、`request_id`、`error`、`interrupted_reads`。只在调用方给定时限内
+重查暂时中断的只读请求（包括 ROS 服务发现暂不可用）。发现失败由工具库的
+`RosControlUnavailable` 区分，不依赖报错文字。服务实例发生变化、记录不存在、结果身份不匹配或到期仍无终态，
+均不能据此继续下发运动。未知结果不证明停稳。此接口不自动使能、停止、恢复或重发指令。
+原 `wait()` 仍保留失败时抛出异常的行为。参数使用错误仍需调用方修正。
+
+## 固件队列的限制
+
+M1 Pro 的 30003 接口是队列执行，不能把轨迹插值后逐周期发送。真实硬件只接受应用明确授权的
+单次 `movej`。关节时间轨迹、直接向标准位置 topic 发送目标、TCP 速度流及笛卡尔直线/圆弧均
+不能用来绕过该限制。工位硬件入口不提供写许可，现场额外条件见[调试流程](commissioning.md)。
+
+1. 控制器和管理器在同一次可写 launch 中取得仅本轮有效的配对材料，不写入 URDF、参数文件或日志。
+   用户仍需显式使能。对未配对的原始使能服务调用，后端拒绝写入。
+2. 应用选择 forward 控制器。经硬件层原子参数服务提交的短期授权绑定端点、一次性 ID、
+   设备代次和截止时间。仅提交参数不会产生动作；未经授权、过期或被修改的目标被拒绝。
+   参数服务是内部交接入口，不是长期配置或控制凭据。每次提交前重新选择控制器，先收到
+   当前实测位置的保持参考，再接受单次授权。落在到位容差内的同位置请求不视为新运动。
+3. 管理器写周期收到与授权完全相同的四轴参考后，异步核验固件正解、队列同步和静止证据。
+   预检线程预连接 30003；随后的写周期再核对时效、起点和门控条件，仅一次非阻塞
+   send。短写、超时、回显不符均中止，不补发。预检线程独立接收 ACK，写周期不等待网络应答。
+   `firmware_motion` 的进度为 prepared、preflight、running、succeeded / cancelled / aborted。
+   已发送、等待确认时 `acknowledged=false`，停止会撤销当前通道，迟到的应答不能恢复旧任务。
+   ACK 后还需控制器空闲、实际/目标位置均在容差内、低速且至少 120 ms 持续稳定才成功。
+   硬件单次凭据最长有效 1.5 秒，目标交接还受到 1.2 秒提交期限约束。可写 launch 的两个进程
+   使用只含取消代次的本机临时文件，停止先使在途授权失效，不必等待预检持有的锁。
+   模式变化及队列目标在 TCP 建连后、发送前再次检查截止时间和本轮代次。
+4. 反馈过期、心跳超时、物理接管或模式变化会关闭门控；正常停止先关闭实际命令入口，再撤销
+   controller_manager 的占用。物理拖动或点动时不夺回设备。未确认停止保留持久化标记；
+   失能请求前也置标记，只有确认稳定失能后才清除。重启后须显式确认停止，不会恢复旧运动。
+   识别到替换机型、重连或物理接管后，不使用旧缓存向其发送停止。单纯反馈连接中断仅在
+   上一有效帧仍小于 120 ms、连接及接管代次未变时尝试停止，结果须有新反馈确认。
+   若公共插件已经锁存底层故障而拒绝参数事务，
+   先由现场确认安全状态并排查故障，再重新启动控制实例和执行恢复。
+5. 应用与 manager 同机，短期凭据使用本机单调时钟。原生 DDS 仍需受信部署，资源互斥不是认证。
+   应用停止更新心跳时，公共插件的看门狗在约 750 ms 后撤销命令门；实际制动和网络确认还需时间。
+   程序被强制终止、网络断开或设备故障时不能保证已入固件队列的动作停止，现场停止装置独立保留。
+
+## 隔离验收
+
+```bash
+ROS_DOMAIN_ID=213 ROS_LOCALHOST_ONLY=1 bash scripts/acceptance.sh
+```
+
+验收先在 `tests/test_*.py` 中执行离线检查，再由 `tests/dds_manager.py` 核对管理器与看门狗，
+`tests/dds_motion.py` 核对运动和恢复，`tests/dds_dashboard.py` 核对浏览器端到端行为。
+另外覆盖安装后的仿真控制器、标定和离线页面。设置 `ROBOT_TEST_BROWSER=0` 时跳过浏览器检查。
+
+DDS 域必须独立且空闲。该脚本DDS 域必须独立且空闲。第二个命令启动真实管理器及标准控制器，固件链路测试使用本机
+127.0.0.1 的三个测试端口；任一端口占用会失败，不访问工位机器人。验证默认未使能、
+控制器互斥、动作终态、心跳过期、只读退出、签名单次下发、320 ms 延迟应答期间的连续反馈
+及 350 ms 延迟应答期间的停止抢占。回环测试不能充当真机验收。
+
+可另外运行完整单轴选速检查。与上面的检查共用本机回环端口，须分开运行。
+在已加载 ROS 环境和模块虚拟环境的终端选择空闲域：
+
+```bash
+ROS_DOMAIN_ID=178 ROS_LOCALHOST_ONLY=1 ROBOT_TEST_ROS=1 ROBOT_TEST_BROWSER=1 \
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q -s tests/dds_speed_matrix.py
+```
+
+ROS 2 客户端和 Chromium 网页分别通过独立的真实管理器向回环固件提交 73 个
+轴、方向和 SpeedJ 组合。逐次检查四轴终点、速度与加速度、单次发送、动作编号和
+控制器终态，并检查停止、失能及控制器空闲。测试端从收到的指令构造反馈，不模拟动力学，
+也不测量真机可达范围、速度或停止距离。
+
+## 时间戳与故障后恢复
+
+同一时间戳重复且测量不变时，不刷新上一帧的时效；同戳内容冲突、时间倒退、设备间隔超限、
+接收间隔超限和网络积压分别记录。重连或物理接管会改变授权代次。新的控制器实例也不会续跑。
+
+可写 M1 Pro 需要工具库插件显式声明 `ros2_control.verified_stop_recovery`。故障锁存时，
+通用调参、使能和运动仍被拒绝。新鲜连接、无占用、未使能命令门且无控制器切换时，
+插件仅将签名恢复请求转交给后端的 `configure_stop_recovery`。参数回调本身不下发动作、
+不清理故障。显式停止操作必须在同一设备代次取得新鲜、空闲、无报警的实测反馈，并消费
+后端的一次性确认，才可解除该层锁存；此时命令门仍关闭。停止和失能是分开的。

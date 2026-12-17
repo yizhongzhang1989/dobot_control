@@ -1,0 +1,4 @@
+recursive-include dobot_control/native *.hpp *.cpp
+recursive-include tests *.py
+recursive-include scripts *.py *.sh
+recursive-include docs *.md
