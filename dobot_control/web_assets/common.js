@@ -6,6 +6,7 @@ export const factors = [rad, rad, 0.001, rad];
 export const axisLabels = ['J1', 'J2', 'J3', 'J4'];
 export const cartLabels = ['X', 'Y', 'Z', 'R'];
 export const round = (n) => Math.round(n * 1e6) / 1e6;
+export const roundDisplay = value => Number(value.toFixed(4));
 export const native = (q) => q.map((v, i) => round(v / factors[i]));
 export const si = (v) => v.map((x, i) => x * factors[i]);
 export const yaw = (p) => {
@@ -21,7 +22,11 @@ export const fixed = (n, precision = 3) => (Number.isFinite(n) ? n.toFixed(preci
 
 export function driverFailure(state) {
   const fault = state?.last_fault;
-  if (!fault?.motion_id) return null;
+  if (!fault) return null;
+  if (!fault.motion_id) {
+    const jog = fault.driver_failure ?? state.firmware_motion;
+    return jog?.jog_axis && jog.id === fault.firmware_id && jog.status === 'aborted' ? jog : null;
+  }
   if (fault.driver_failure) return fault.driver_failure;
   const task = state.firmware_motion;
   const ticket = fault.firmware_id ?? fault.feedback?.firmware_motion?.id;
@@ -35,6 +40,11 @@ export function faultSummary(reason) {
   if (/source_timestamp_frozen|source_timestamp_gap|source_timestamp_reversed/.test(String(reason)))
     return '设备反馈时间戳冻结或跳变，请核对诊断页的设备间隔和接收间隔';
   const message = String(reason || '');
+  const rejected = message.match(/(DisableRobot|ResetRobot|EnableRobot) rejected: ErrorID=(-?\d+)/i);
+  if (rejected) {
+    const action = { disablerobot: '失能', resetrobot: '停止', enablerobot: '使能' }[rejected[1].toLowerCase()];
+    return '控制器拒绝' + action + '（ErrorID=' + rejected[2] + '），请核对实际状态和报警码';
+  }
   if (/outside the permitted travel path/i.test(message)) return '起点变化，当前路径超出允许范围，请同步关节位置';
   if (/feedback timestamp|backlog|feedback age|source stamp|time discontinuity|time jump/i.test(message))
     return '反馈时间异常或积压';

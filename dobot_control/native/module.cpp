@@ -38,6 +38,8 @@ static py::dict state(const Frame &s) {
         "velocities"_a = s.velocities, "efforts"_a = s.efforts, "target_positions"_a = s.target,
         "tcp_pose"_a = tcp, "native_xyzr"_a = s.xyzr, "speed_scaling"_a = s.scaling,
         "joint_speed_ratio"_a = s.speed, "joint_acceleration_ratio"_a = s.acceleration,
+        "hand_type"_a = s.hand, "linear_speed_ratio"_a = s.linear_speed,
+        "linear_acceleration_ratio"_a = s.linear_acceleration,
         "payload_kg"_a = s.payload[0],
         "payload_center_mm"_a = std::array<double, 3>{s.payload[1], s.payload[2], s.payload[3]},
         "user"_a = s.user, "tool"_a = s.tool, "queue_running"_a = s.queue, "paused"_a = s.paused,
@@ -97,6 +99,7 @@ PYBIND11_MODULE(_native, m) {
         .def("close", &Receiver::close, py::call_guard<py::gil_scoped_release>());
     py::class_<SpeedWindow>(m, "SpeedWindow")
         .def(py::init<std::int64_t, Joints, int, int>())
+        .def_readwrite("linear", &SpeedWindow::linear)
         .def("observe", &SpeedWindow::observe)
         .def("snapshot", [](const SpeedWindow &s, int repeats) {
             return py::dict(

@@ -42,18 +42,15 @@ SIM_FIELDS = {
         "rad/s, rad/s, m/s, rad/s",
         list(m.RATE),
         0.0001,
-        1.2,
+        max(v for _, _, v in m.BOUNDS),
         0.001,
         "按 J1 到 J4 排列。J3 升降使用 m/s，所有值不得高于仿真驱动上限。",
     ),
     "motion.linear_speed": _field(
-        "TCP 默认线速度", "m/s", 0.02, 0.001, 0.04, 0.001, "用于自动定时的笛卡尔路径和速度流上限。"
+        "TCP 默认线速度", "m/s", 0.02, 0.001, 0.04, 0.001, "用于自动定时的笛卡尔路径。"
     ),
     "motion.angular_speed": _field(
-        "TCP 默认角速度", "rad/s", 0.3, 0.01, 0.5, 0.01, "绕 Z 轴，自动定时与速度流上限。"
-    ),
-    "motion.stream_timeout": _field(
-        "实时流超时", "s", 0.2, 0.05, 0.25, 0.01, "超时停止推进目标，丢弃旧输入。"
+        "TCP 默认角速度", "rad/s", 0.3, 0.01, 0.5, 0.01, "绕 Z 轴，用于自动定时的笛卡尔路径。"
     ),
     "motion.goal_timeout": _field(
         "到位等待", "s", 3.0, 0.5, 10.0, 0.1, "规划时长外等待执行结果及稳定反馈的时间。"
@@ -133,7 +130,7 @@ class Settings:
             ):
                 raise ValueError(f"{key} outside allowed range")
             if key == "motion.joint_velocity_limits" and any(
-                v > 2 * bound for v, bound in zip(numbers, m.RATE)
+                v > bound[2] for v, bound in zip(numbers, m.BOUNDS)
             ):
                 raise ValueError("Velocity above simulation actuator limit (J3 in m/s)")
             if key == "motion.goal_tolerances" and numbers[2] > 0.001:
@@ -175,6 +172,13 @@ class Settings:
             raw = json.loads(self.path(name).read_text(encoding="utf8"))
         except OSError as exc:
             raise ValueError("Profile unavailable") from exc
+        # Accept saved simulation profiles from before position streaming was removed.
+        if (
+            self.identity["backend"] == "sim"
+            and isinstance(raw, dict)
+            and isinstance(raw.get("values"), dict)
+        ):
+            raw["values"].pop("motion.stream_timeout", None)
         if (
             not isinstance(raw, dict)
             or raw.get("schema_version") != 1

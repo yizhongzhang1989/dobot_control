@@ -86,7 +86,7 @@ def test_hardware_bounds_and_stopped_feedback():
             if path == "/"
             else "assets/model/m1pro.urdf"
             if path == "/robot/model.urdf"
-            else path[1:]
+            else path[1:].replace("robot/meshes/", "assets/model/meshes/")
         )
         if not resource.is_file() or not resource.resolve().is_relative_to(WEB):
             return route.abort()

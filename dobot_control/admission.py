@@ -8,7 +8,7 @@ import secrets
 import struct
 import time
 
-from . import model as m, wide
+from . import model as m, wide, point
 
 KEY_ENV = "DOBOT_CONTROL_SESSION_KEY"
 CANCEL_ENV = "DOBOT_CONTROL_CANCEL_PATH"
@@ -18,6 +18,8 @@ MAC = "firmware.signature"
 ENABLE, DISABLE, MOVE, RECOVER = 1, 2, 3, 4
 ADOPT_STOP = 5
 ATTACH = 6  # Bind an already powered, stationary device. Never powers it on.
+ALARM_DISABLE = 7  # One power-off only; never accepted as an enable or a move.
+RECOVERY_OPS = (RECOVER, ALARM_DISABLE)
 # The signed operation binds both the joint and its exact requested ratio.
 # The driver checks the direction-specific cap again against fresh feedback.
 WIDE = {
@@ -25,7 +27,23 @@ WIDE = {
     for axis, (up, down) in enumerate(zip(wide.POSITIVE, wide.NEGATIVE), 1)
     for speed in range(1, max(up[0], down[0]) + 1)
 }
+# Distinct operation range; a single-axis ticket cannot be upgraded to coordinated motion.
+WIDE.update({500 + speed: (0, speed) for speed in range(1, point.MAX_SPEED + 1)})
+LINEAR = {600 + speed: (0, speed) for speed in range(1, point.MAX_LINEAR_SPEED + 1)}
+WIDE.update(LINEAR)
+_MOVE_CODES = {(axis, speed, op in LINEAR): op for op, (axis, speed) in WIDE.items()}
 MOVES = frozenset((MOVE, *WIDE))
+# Base operation IDs are below 1000. Bind the optional AccJ to the same
+# signed ticket without adding a writable, persistent hardware parameter.
+ACC_STRIDE = 1000
+# A jog ticket binds one native direction; updates only renew that same jog.
+JOG = {
+    720 + i: axis + sign
+    for i, (axis, sign) in enumerate(
+        (axis, sign) for axis in ("J1", "J2", "J3", "J4", "X", "Y", "Z", "R") for sign in "+-"
+    )
+}
+UPDATE, RELEASE = 710, 711
 TICKET_LIFE = 1.5
 
 
@@ -119,10 +137,18 @@ def verify(changes, key, expected_epoch):
     target = m.vector(changes[TARGET])
     ticket = m.vector(changes[TICKET])
     mac = m.vector(changes[MAC])
-    op, identifier, epoch, expires = ticket
+    encoded, identifier, epoch, expires = ticket
+    acc_j, op = divmod(encoded, ACC_STRIDE)
     generation = cancel_generation()
     if (
-        (op not in (ENABLE, DISABLE, RECOVER, ADOPT_STOP, ATTACH) and op not in MOVES)
+        encoded != int(encoded)
+        or not 0 <= acc_j <= wide.MAX_ACC_J
+        or (acc_j and (op not in MOVES or op in LINEAR))
+        or (
+            op not in (ENABLE, DISABLE, *RECOVERY_OPS, ADOPT_STOP, ATTACH, UPDATE, RELEASE)
+            and op not in MOVES
+            and op not in JOG
+        )
         or identifier != int(identifier)
         or not 0 < identifier <= 2**48
         or epoch != expected_epoch
@@ -133,13 +159,13 @@ def verify(changes, key, expected_epoch):
         )
     ):
         raise RuntimeError("invalid or expired hardware authorization")
-    return op, int(identifier), expires, target, generation
+    return int(op), int(identifier), expires, target, generation, int(acc_j) or None
 
 
-def _authorize(transport, operation, target, valid_until=None, *, cancel_epoch=None, source=None):
+def _authorize(
+    transport, operation, target, valid_until=None, *, cancel_epoch=None, source=None, acc_j=None
+):
     """Request-local, monotonic, non-replayable proof; never renew or retry here."""
-    from rcl_interfaces.srv import SetParametersAtomically
-    from rclpy.parameter import Parameter
 
     if cancel_epoch is None:
         cancel_epoch = cancel_generation()
@@ -152,9 +178,9 @@ def _authorize(transport, operation, target, valid_until=None, *, cancel_epoch=N
     while (
         state.get("driver_monotonic", 0) < started
         or (state.get("feedback_frozen") and operation != RECOVER)
-        or (operation in MOVES and state.get("firmware_input") != "idle")
+        or ((operation in MOVES or operation in JOG) and state.get("firmware_input") != "idle")
         or (
-            operation == RECOVER
+            operation in RECOVERY_OPS
             and any(state.get("ros2_control", {}).get(k) for k in ("stopping", "armed", "claimed"))
         )
     ):
@@ -171,31 +197,66 @@ def _authorize(transport, operation, target, valid_until=None, *, cancel_epoch=N
     if operation == ATTACH and (
         not state.get("attachable")
         or source != (state["feedback_generation"], state["takeover_generation"])
-        or not m.near(state["positions"], target)
+        or not m.near(m.start_positions(state), target)
     ):
         raise RuntimeError("Drive state changed before attaching")
+    if operation == ALARM_DISABLE and (
+        state.get("robot_mode") != 9
+        or not state.get("enabled")
+        or source != (state.get("feedback_generation"), state.get("takeover_generation"))
+    ):
+        raise RuntimeError("报警或设备状态已改变，请核对当前状态")
     epoch = state["firmware_epoch"]
+    if acc_j is not None:
+        operation += ACC_STRIDE * wide.acceleration(acc_j, None)
     identifier, changes = _signed_parameters(
         key, epoch, operation, target, valid_until, cancel_epoch=cancel_epoch
     )
-    client = transport.node.create_client(
-        SetParametersAtomically,
-        "hardware/set_parameters_atomically",
-        callback_group=transport.group,
-    )
-    try:
-        request = SetParametersAtomically.Request(
-            parameters=[
-                Parameter(k, Parameter.Type.DOUBLE_ARRAY, v).to_parameter_msg()
-                for k, v in changes.items()
-            ]
+    _send(transport, changes)
+    return identifier
+
+
+def _send(transport, changes):
+    from rcl_interfaces.srv import SetParametersAtomically
+    from rclpy.parameter import Parameter
+
+    if not hasattr(transport, "_m1_admission_client"):
+        transport._m1_admission_client = transport.node.create_client(
+            SetParametersAtomically,
+            "hardware/set_parameters_atomically",
+            callback_group=transport.group,
         )
-        result = transport.call(client, request).result
-        if not result.successful:
-            raise RuntimeError("hardware admission rejected: " + result.reason)
-        return identifier
-    finally:
-        transport.node.destroy_client(client)
+    request = SetParametersAtomically.Request(
+        parameters=[
+            Parameter(k, Parameter.Type.DOUBLE_ARRAY, v).to_parameter_msg()
+            for k, v in changes.items()
+        ]
+    )
+    result = transport.call(transport._m1_admission_client, request).result
+    if not result.successful:
+        raise RuntimeError("hardware admission rejected: " + result.reason)
+
+
+def begin_jog(transport, axis, hold, cancel_epoch):
+    op = next((k for k, name in JOG.items() if name == axis), None)
+    if op is None:
+        raise ValueError("Unknown jog direction")
+    return _authorize(transport, op, hold, cancel_epoch=cancel_epoch)
+
+
+def update_jog(transport, stream, goal, release=False, *, valid_until=None):
+    deadline = time.monotonic() + 0.2
+    if valid_until is not None and not release:
+        deadline = min(valid_until, deadline)
+    _, changes = _signed_parameters(
+        load_key(),
+        stream["ticket"],
+        RELEASE if release else UPDATE,
+        goal,
+        deadline,
+        cancel_epoch=stream["cancel_epoch"],
+    )
+    _send(transport, changes)
 
 
 def authorize_enable(transport, enabled, *, valid_until=None):
@@ -208,7 +269,7 @@ def authorize_attach(transport, snapshot, cancel_epoch):
     return _authorize(
         transport,
         ATTACH,
-        m.checked(snapshot["positions"]),
+        m.measured(m.start_positions(snapshot)),
         cancel_epoch=cancel_epoch,
         source=(snapshot["feedback_generation"], snapshot["takeover_generation"]),
     )
@@ -219,6 +280,15 @@ def authorize_recovery(transport):
     return _authorize(transport, RECOVER, [0.0] * 4)
 
 
+def authorize_alarm_disable(transport, state):
+    return _authorize(
+        transport,
+        ALARM_DISABLE,
+        [0.0] * 4,
+        source=(state["feedback_generation"], state["takeover_generation"]),
+    )
+
+
 def adopt_stop(transport, positions, *, valid_until, cancel_epoch):
     return _authorize(
         transport, ADOPT_STOP, m.checked(positions), valid_until, cancel_epoch=cancel_epoch
@@ -226,15 +296,32 @@ def adopt_stop(transport, positions, *, valid_until, cancel_epoch):
 
 
 def authorize_target(
-    transport, positions, *, valid_until=None, wide_axis=None, speed_j=None, cancel_epoch=None
+    transport,
+    positions,
+    *,
+    valid_until=None,
+    wide_axis=None,
+    speed_j=None,
+    acc_j=None,
+    cancel_epoch=None,
+    straight=False,
 ):
     operation = MOVE
+    if straight and wide_axis != 0:
+        raise ValueError("Linear motion requires a reviewed TCP target")
     if wide_axis is not None or speed_j is not None:
         if type(wide_axis) is not int or type(speed_j) is not int:
             raise ValueError("Single-axis motion requires an axis and speed")
-        operation = wide_axis * 100 + speed_j
-        if WIDE.get(operation) != (wide_axis, speed_j):
+        operation = _MOVE_CODES.get((wide_axis, speed_j, straight))
+        if operation is None:
             raise ValueError("Unknown M1 Pro axis or speed")
+    if straight and acc_j is not None:
+        raise ValueError("AccJ requires a joint endpoint")
     return _authorize(
-        transport, operation, m.checked(positions), valid_until, cancel_epoch=cancel_epoch
+        transport,
+        operation,
+        m.checked(positions),
+        valid_until,
+        cancel_epoch=cancel_epoch,
+        acc_j=acc_j,
     )

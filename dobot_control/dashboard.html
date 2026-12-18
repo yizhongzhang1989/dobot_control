@@ -150,6 +150,7 @@
             <canvas id="arm" aria-label="机械臂实测三维姿态，可拖动旋转、滚轮缩放"></canvas>
             <div id="scene-status">正在加载模型</div>
             <div id="labels"></div>
+            <svg id="tcp-handles" aria-label="TCP 拖动手柄" hidden></svg>
             <div class="view-tools">
               <button class="icon" id="reset-view" aria-label="重置视角" title="重置视角">
                 <svg><use href="#i-fit" /></svg>
@@ -249,22 +250,52 @@
           <div data-panel="control" id="control">
             <div class="segmented control-tabs" aria-label="运动类型">
               <button data-motion="joint" aria-pressed="true">关节</button
-              ><button data-motion="tcp">笛卡尔</button><button data-motion="path">轨迹</button>
+              ><button data-motion="tcp">TCP 移动</button><button data-motion="path">轨迹</button>
               <button id="rehearsal-tab" data-motion="rehearsal" hidden>预演</button>
             </div>
+              <div id="drag-tools" class="line" hidden>
+                <strong>3D 手柄</strong><span class="spacer"></span>
+                <div class="segmented" aria-label="TCP 手柄">
+                  <button data-handle="xyz" aria-pressed="true">平移</button>
+                  <button data-handle="yaw" aria-pressed="false">旋转 R</button>
+                  <button data-handle="off" aria-pressed="false">观察</button>
+                </div>
+              </div>
             <div id="joint-mode" class="line" hidden>
-              <h3>关节模式</h3>
+                <h3>关节操作</h3>
               <span class="spacer"></span>
               <div class="segmented" role="group" aria-label="关节操作范围">
+                <button id="joint-point" aria-pressed="false" hidden>目标定位</button>
                 <button id="joint-fine" aria-pressed="true">精调</button>
                 <button id="joint-wide" aria-pressed="false">大行程</button>
               </div>
+            </div>
+            <div data-action-panel="point" hidden>
+              <div class="line section-heading">
+                <h3>四轴绝对目标</h3><span class="spacer"></span>
+                <button id="point-sync" class="link">同步实测位置</button>
+              </div>
+              <div id="point-joints"></div>
+              <p id="point-bounds" class="hint"></p>
+              <div id="point-options"></div>
+              <div class="point-actions">
+                <button id="point-preview">核对目标</button>
+                <button id="point-execute" class="primary" disabled>执行关节定位</button>
+              </div>
+              <div id="point-summary" class="plan-review" role="status"></div>
+              <p class="hint">滑块只修改目标。核对目标和指令倍率后点击执行。自碰撞由上层检查。</p>
             </div>
             <div data-action-panel="joint">
               <div class="line section-heading">
                 <h3>关节点动</h3>
                 <span class="spacer"></span>
-                <label
+                <label id="jog-mode-label" hidden>模式
+                  <select id="jog-mode" aria-label="关节点动模式">
+                    <option value="step">单步</option>
+                    <option value="hold">按住点动</option>
+                  </select>
+                </label>
+                <label id="step-label"
                   >步长
                   <select id="step" aria-label="点动步长">
                     <option>0.1</option>
@@ -274,7 +305,7 @@
                     <option>5</option>
                   </select></label
                 >
-                <small>° / mm</small>
+                <small id="step-unit">° / mm</small>
               </div>
               <div id="rows"></div>
               <div class="line section-heading">
@@ -284,6 +315,7 @@
               <div class="vector" id="joint-target"></div>
               <div id="target-issue" class="hint" role="status" hidden></div>
               <div id="limits-note" class="hint"></div>
+              <div id="fine-options"></div>
               <div class="line duration">
                 <label for="duration">运动时长（0 自动）</label
                 ><input
@@ -348,6 +380,7 @@
                 </label>
                 <span id="wide-speed-note"></span>
               </div>
+              <div id="wide-options"></div>
               <div id="wide-tracking" hidden>
                 <div class="line">
                   <span id="wide-phase">等待执行</span><span class="spacer"></span>
@@ -371,6 +404,8 @@
                 <span class="spacer"></span><button class="link" id="copy-pose">同步当前位姿</button>
               </div>
               <div id="cart-target" class="vector"></div>
+              <div id="cart-ranges"></div>
+              <div id="tcp-increments" hidden></div>
               <div class="row">
                 <label
                   >路径类型<select id="cart-mode">
@@ -398,20 +433,17 @@
                   >s</small
                 >
               </div>
+              <div id="tcp-options" hidden></div>
               <button id="cart-preview" class="full">预检直线路径</button>
+              <div id="tcp-summary" class="plan-review" role="status"></div>
               <button class="primary full" id="execute-cart">
                 <svg><use href="#i-play" /></svg>执行 TCP 目标
               </button>
-              <div id="jog-tcp">
+              <div id="jog-tcp" hidden>
                 <div class="line section-heading">
-                  <h3>按住点动</h3>
-                  <span class="spacer"></span
-                  ><select id="twist-frame" aria-label="点动坐标系">
-                    <option value="base">基座</option>
-                    <option value="tool">工具</option>
-                  </select>
+                  <h3>按住点动 · 基座坐标系</h3>
                 </div>
-                <div class="hint">松开即停止发送。平移 5 mm/s，旋转 3°/s。</div>
+                <div class="hint" id="jog-hint"></div>
                 <div id="twists"></div>
               </div>
               <p id="cart-availability" class="hint"></p>
@@ -435,7 +467,7 @@
                 <button class="link" id="preview-live">填入实测值</button></div>
               <div class="vector" id="preview-joints"></div>
               <div class="row"><button id="preview-add">添加点位</button>
-                <button id="preview-check" class="primary">检查路径</button></div>
+                <button id="preview-check" class="primary">生成预演</button></div>
               <div class="line section-heading">
                 <h3 id="preview-count">点位列表</h3><span class="spacer"></span>
                 <button class="link" id="preview-clear">清空</button></div>
@@ -447,7 +479,7 @@
                   <output id="preview-index"></output></div>
                 <output id="preview-pose"></output>
               </div>
-              <p class="hint">从实测位置开始，按关节插值显示。检查裸机小臂、腕部与立柱、升降座的几何包络，不包含工具、线缆和外部环境。预演不授权运动。</p>
+              <p class="hint">从实测位置开始，按关节插值显示。预演不检查自碰撞，也不发送运动指令。</p>
             </div>
             <div data-action-panel="path" hidden>
               <div class="line section-heading">
@@ -558,7 +590,7 @@
         </p>
         <h3>运动与停止</h3>
         <p>
-          先确认页面标识为仿真或真机。点动按钮按指定步长执行一次；拖动滑块只预览，确认目标后再执行。Esc
+          滑块、数字框和三维手柄只编辑目标。核对后点击执行。按住点动时松手制动。Esc
           等同于“停止”，取消并保持，不能替代现场急停。
         </p>
         <p id="wide-guide" hidden>

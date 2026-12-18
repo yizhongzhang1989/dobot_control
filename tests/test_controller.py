@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
-from robot_application_toolkit.check import validate_snapshot
+from dds_support import assert_sim_snapshot
 
 from dobot_control import model as m
 from dobot_control.controller import Controller
@@ -80,6 +80,7 @@ def test_slow_admission_allows_read_and_stop_without_late_publish(tmp_path, monk
 
     class Transport(SimTransport):
         publisher = SimpleNamespace(get_subscription_count=lambda: 1)
+        action = SimpleNamespace(server_is_ready=lambda: True, send_goal_async=writes.append)
 
         def read(self):
             s = super().read()
@@ -151,7 +152,7 @@ def test_reject_invalid_joint_commands(bad, controller):
 
 def test_shared_producers_serialize_motion_and_stop_is_global(controller):
     c = controller
-    assert not validate_snapshot(c.info(), c.state())
+    assert_sim_snapshot(c.info(), c.state())
     assert "shared_commands" in c.info()["capabilities"]
     assert "control_lease" not in c.state()
     with pytest.raises(RuntimeError):
@@ -180,20 +181,30 @@ def test_action_result_alone_is_not_measured_success(controller):
     assert c.state()["recovery_required"] and not c.state()["command_ready"]
 
 
-def test_stream_watchdog_and_bad_frames(controller):
-    c = controller
-    c.enable()
-    with pytest.raises(ValueError):
-        c.servo_twist([0.0, 0.0, 0.0], [0.001, 0.0, 0.0])
-    c.servo_twist([0.0, 0.0, 0.003], [0.0, 0.0, 0.0], "tool")
-    now = time.monotonic()
-    c._tick(now, 0.01)
-    assert c.transport.device.reference[2] > 0.12
-    c._tick(now + 0.21, 0.01)
-    assert not c.state()["streaming"] and not c.transport.selected
-    ref = c.transport.device.reference[:]
-    c._tick(now + 0.3, 0.01)
-    assert c.transport.device.reference == ref
+def test_no_servo_capabilities_or_stream_configuration(controller):
+    from dobot_control.client import M1RosClient
+
+    for name in ("servo_joints", "servo_pose", "servo_twist"):
+        assert not callable(getattr(M1RosClient, name, None))
+    info = controller.info()
+    assert not {
+        "servo_joints",
+        "servo_twist",
+        "servo_pose",
+        "drag_stream",
+        "joint_follow",
+    }.intersection(info["capabilities"])
+    assert not {
+        "stream_timeout",
+        "stream_input",
+        "stream_topic",
+        "servo_topics",
+        "vla_profile",
+        "drag_profile",
+    }.intersection(info)
+    assert "motion.stream_timeout" not in controller.settings()["fields"]
+    with pytest.raises(RuntimeError, match="未开启原生点动"):
+        controller.movej(jog={"axis": "J1+"})
 
 
 def test_failed_stop_and_explicit_recovery(controller):

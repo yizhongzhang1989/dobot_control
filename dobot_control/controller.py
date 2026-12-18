@@ -1,8 +1,8 @@
 """M1 Pro application lifecycle over the standard ROS 2 controllers.
 
 The only path to actuator references is the controller_manager transport.
-Simulation uses standard trajectory actions and forward commands. Firmware
-receives one bounded endpoint via an authorized forward position command.
+Hardware joint targets use zero-time JTC actions. Linear moves and native
+jogs use the forward controller. Firmware completion is checked independently.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from . import admission, model as m, wide
+from . import admission, model as m, wide, point
 from .configuration import Configuration
 from .hardware import STEP, FREEZE_LIMIT
 from .motions import Motions
@@ -53,7 +53,7 @@ class Controller(Motions, Configuration):
         self.last_fault = None
         self.active = None
         self.history = {}
-        self.stream = None
+        self.jog_session = None
         self._generation = 0
         self._events = deque(maxlen=50)
         self._controllers = {}
@@ -62,7 +62,16 @@ class Controller(Motions, Configuration):
         self._threads = []
         self._dispatch_thread = None
         sample = transport.read()
-        self.workspace = wide.Workspace.parse(sample.get("workspace_spec"), host)
+        self.point_allowed = bool(
+            self.hardware
+            and self.writable
+            and sample.get("point_motion")
+            and sample.get("wide_motion")
+        )
+        self.surveyed = sample.get("workspace_spec") is not None
+        self.jog_allowed = self.point_allowed and sample.get("native_jog") is True
+        self.workspace = point.workspace_for(sample.get("workspace_spec"), host, self.point_allowed)
+        self._point_plans = {}
         self.stroke = VerticalStroke.parse(sample.get("vertical_stroke"))
         self.wide_allowed = bool(
             self.hardware and self.writable and sample.get("wide_motion") and not self.stroke
@@ -115,16 +124,26 @@ class Controller(Motions, Configuration):
                     "runtime_settings",
                     "named_tcp",
                 ]
+            if self.hardware and self.writable and not self.stroke:
+                capabilities.append("joint_acceleration")
             if self.wide_allowed:
                 capabilities.extend(["wide_joint", "wide_joint_speed", "adopt_verified_stop"])
+            if self.point_allowed:
+                capabilities.extend(
+                    [
+                        "point_motion",
+                        "joint_endpoint_action",
+                        "tcp_linear",
+                        "movel",
+                    ]
+                )
+            if self.jog_allowed:
+                capabilities.append("native_jog")
             if not self.hardware:
                 capabilities += [
                     "trajectory",
                     "movel",
                     "movec",
-                    "servo_joints",
-                    "servo_twist",
-                    "servo_pose",
                     "cartesian_path_preview",
                     "per_motion_joint_tolerance",
                     "optional_joint_velocity_limits",
@@ -137,6 +156,7 @@ class Controller(Motions, Configuration):
                 instance_id=self.instance,
                 read_only=not self.writable,
                 control_framework="ros2_control",
+                self_collision_check=False,
                 control_rate_hz=125.0,
                 feedback_timeout=0.2,
                 feedback_freeze_limit=FREEZE_LIMIT if self.hardware else None,
@@ -151,8 +171,8 @@ class Controller(Motions, Configuration):
                     efforts="MActual (vendor units)" if self.hardware else "simulated",
                 ),
                 hardware_step_limit=self._steps() if self.hardware else None,
+                point_limits=point.limits(self.workspace) if self.point_allowed else None,
                 vertical_stroke=self.stroke.snapshot() if self.stroke else None,
-                stream_timeout=self.parameters.values.get("motion.stream_timeout", 0.2),
                 goal_timeout=self.parameters.values.get("motion.goal_timeout", 5.0),
                 joint_goal_tolerances=self.parameters.values.get(
                     "motion.goal_tolerances", list(m.TOL)
@@ -163,7 +183,6 @@ class Controller(Motions, Configuration):
                     + "/"
                     + self.transport.trajectory_controller
                     + "/follow_joint_trajectory",
-                    positions=ns + "/" + self.transport.position_controller + "/commands",
                 ),
                 namespace=ns,
                 firmware=None,
@@ -174,6 +193,7 @@ class Controller(Motions, Configuration):
         q = state["positions"]
         if not self.wide_allowed or self.armed or not q:
             return False, False
+        q = m.start_positions(state)
         fine = state.get("fine_anchor")
         inside = wide.inside(
             state.get("wide_anchor") or q,
@@ -182,6 +202,14 @@ class Controller(Motions, Configuration):
             self.workspace,
         )
         return not inside, bool(fine and not m.near(q, fine, STEP))
+
+    def _enable_issue(self, state, frames):
+        """Report configuration mismatches before selecting a controller or arming."""
+        if not self.hardware or not self.workspace or not state.get("connected"):
+            return ""
+        if self.surveyed and frames["tcp"]["active"] != "flange":
+            return "现场工作区只适用于已核实的法兰配置"
+        return wide.setup_issue(state)
 
     def _reviewed_stop(self, state):
         candidate = state.get("stop_candidate")
@@ -233,14 +261,30 @@ class Controller(Motions, Configuration):
             q = s["positions"]
             frames = self.frames()
             fine = s.get("fine_anchor")
+            # Filter stationary encoder noise against the endpoint actually
+            # dispatched for this gesture, not its original start or a newer
+            # unsent request. The measured pose remains available unmodified.
+            hold = fine
+            task = s.get("firmware_motion") or {}
+            if (
+                self.jog_session
+                and task.get("status") == "tracking"
+                and self.jog_session.get("ticket") == task.get("id")
+                and task.get("id") is not None
+            ):
+                hold = task["positions"]
             # In wide mode a cleared fine reference must stay retired.
             if not self.wide_allowed and not fine:
                 fine = self.anchor
             outside, rearm = self._workspace_limits(s)
+            reference = m.feedback_reference(m.start_positions(s)) if q else []
             limits = [
-                name for name, v, (lo, hi, _) in zip(m.NAMES, q, m.BOUNDS) if not lo <= v <= hi
+                name
+                for name, v, (lo, hi, _) in zip(m.NAMES, reference, m.BOUNDS)
+                if not lo <= v <= hi
             ]
             graph = s.get("ros2_control", {})
+            enable_issue = "" if self.armed else self._enable_issue(s, frames)
             available = (
                 self.writable
                 and s.get("enabled")
@@ -256,7 +300,7 @@ class Controller(Motions, Configuration):
                 and s.get("attachable")
                 and s.get("connected")
                 and not self.armed
-                and not self.stream
+                and not self.jog_session
                 and not self.closed.is_set()
                 and not self._stop_latched
                 and not self.stop_unconfirmed
@@ -269,13 +313,10 @@ class Controller(Motions, Configuration):
                 and not limits
                 and len(q) == len(m.NAMES)
                 and (fine is None or m.near(q, fine, STEP))
-                and (
-                    not self.workspace
-                    or (not wide.setup_issue(s) and frames["tcp"]["active"] == "flange")
-                )
+                and not enable_issue
             )
             if attach and fine is None:
-                fine = list(q)
+                fine = reference
             flange = s.get("tcp_pose") if self.hardware else (m.fk(q) if q else None)
             target = s.get("native_target_positions") if self.hardware else s["target_positions"]
             target = target if s.get("connected") and target else []
@@ -284,8 +325,8 @@ class Controller(Motions, Configuration):
                 mode = "offline"
             elif self.active:
                 mode = "running"
-            elif self.stream:
-                mode = self.stream["kind"]
+            elif self.jog_session:
+                mode = self.jog_session["kind"]
             elif s["errors"] or self.fault:
                 mode = "fault"
             errors = list(s["errors"])
@@ -307,11 +348,12 @@ class Controller(Motions, Configuration):
                 frames=frames,
                 settings_revision=self.parameters.revision,
                 hardware_anchor=fine,
+                control_positions=reference,
                 wide_joint=wide.describe(
                     s.get("wide_anchor"),
                     s,
                     self.parameters.values["motion.step_scale"],
-                    s.get("fine_anchor"),
+                    hold,
                     self.workspace,
                 )
                 if self.wide_allowed and q
@@ -320,8 +362,9 @@ class Controller(Motions, Configuration):
                 outside_workcell=outside,
                 rearm_outside_anchor=rearm,
                 outside_command_limits=limits,
+                enable_issue=enable_issue,
                 motion=copy.deepcopy(self.active),
-                streaming=self.stream is not None,
+                streaming=self.jog_session is not None,
                 last_motion=copy.deepcopy(next(reversed(self.history.values()), None)),
                 stop_unconfirmed=self.stop_unconfirmed or bool(s.get("stop_unconfirmed")),
                 recovery_required=bool(self.fault or s.get("recovery_required")),
@@ -333,6 +376,9 @@ class Controller(Motions, Configuration):
                 target_positions=target,
                 target_tcp_pose=self.model.fk(target) if target else None,
             )
+            if s["wide_joint"] and reference != q and not limits:
+                # Never copy an out-of-range encoder count into an editable TCP goal.
+                s["wide_joint"]["held_tcp_pose"] = self.model.fk(s["wide_joint"]["held"])
             if s.get("stop_candidate"):
                 s["stop_candidate"] = self._reviewed_stop(s)
             return s
@@ -362,7 +408,7 @@ class Controller(Motions, Configuration):
                 not current
                 or candidate != current
                 or self.active
-                or self.stream
+                or self.jog_session
                 or self.armed
                 or self.stopping.is_set()
                 or s["feedback_age"] >= 0.12
@@ -401,7 +447,7 @@ class Controller(Motions, Configuration):
             self._require()
             if self._dispatch_thread and self._dispatch_thread.is_alive():
                 raise RuntimeError("Wait for the previous controller handoff to finish")
-            if self.fault or self.active or self.stream:
+            if self.fault or self.active or self.jog_session:
                 raise RuntimeError("Stop and confirm recovery before enabling")
             if self.armed:
                 return self._ready()
@@ -413,7 +459,12 @@ class Controller(Motions, Configuration):
             ):
                 raise RuntimeError("Need fresh feedback and confirmed stop")
             if self.hardware:
-                m.checked(data["positions"])
+                if data.get("robot_mode") == 9 or data.get("controller_alarm"):
+                    raise RuntimeError(
+                        (data.get("controller_alarm") or {}).get("message")
+                        or "控制器报警，不能使能"
+                    )
+                m.measured(m.start_positions(data))
                 if data.get("external_power"):
                     if not data.get("attachable"):
                         raise RuntimeError("驱动已使能，等待空闲和稳定反馈")
@@ -433,8 +484,8 @@ class Controller(Motions, Configuration):
                     raise RuntimeError("当前姿态不在本站配置的调试工作区内")
                 if rearm:
                     raise RuntimeError("上次控制会话未正常结束，请核对停点；这不是机器人定位误差")
-                if self.workspace and self.frames()["tcp"]["active"] != "flange":
-                    raise RuntimeError("现场工作区只适用于已核实的法兰配置")
+                if issue := self._enable_issue(data, self.frames()):
+                    raise RuntimeError(issue)
             try:
                 self.transport.select(None)
                 self.transport.watchdog(True)
@@ -451,7 +502,7 @@ class Controller(Motions, Configuration):
                 self.armed = True
                 self._stop_latched = False
                 if self.hardware and not self.wide_allowed and self.anchor is None:
-                    self.anchor = list(data["positions"])
+                    self.anchor = m.measured(m.start_positions(data))
                 self._generation += 1
                 self._event("已接入运行中的驱动" if attach is not None else "使能已确认")
                 return self.state()
@@ -459,10 +510,74 @@ class Controller(Motions, Configuration):
                 self._abort("Enable failed: " + str(exc))
                 raise
 
+    def _disable_in_alarm(self, state):
+        """Use a single signed power-off transaction even with a latched manager."""
+        if self.active or self.jog_session or self.armed:
+            raise RuntimeError("正在停止运动，请核实现场状态")
+        self._stop_latched = True
+        self._generation += 1
+        self._heartbeat_enabled = False
+        ticket = admission.authorize_alarm_disable(self.transport, state)
+        error = None
+        try:
+            self.transport.hold()
+        except (RuntimeError, OSError) as exc:
+            # A persistent alarm prevents the generic manager from releasing
+            # its latch. Only a matching driver receipt can confirm power-off.
+            error = exc
+        until = time.monotonic() + 0.6
+        while True:
+            current = self.transport.read()
+            if (
+                current.get("alarm_disable_id") == ticket
+                and current.get("connected")
+                and not current["enabled"]
+                and not current.get("feedback_frozen")
+                and current["feedback_age"] < 0.12
+                and all(
+                    current[k] == state[k] for k in ("feedback_generation", "takeover_generation")
+                )
+            ):
+                self.transport.watchdog(False)
+                if not error and not current["errors"] and not current.get("recovery_required"):
+                    self.fault = ""
+                    self.stop_unconfirmed = False
+                self._event("已确认驱动失能，报警状态独立显示")
+                return self.state()
+            if time.monotonic() >= until:
+                detail = str(error).split("\n", 1)[0] if error else "未收到失能反馈"
+                self._event("报警失能未确认：" + detail, "error")
+                raise RuntimeError("报警失能未确认：" + detail) from error
+            time.sleep(0.02)
+
     def disable(self):
         with self._lock:
             self._require()
-            if self.active or self.stream or self.armed:
+            if self.hardware:
+                state = self.transport.read()
+                if state.get("robot_mode") == 9:
+                    if not state.get("connected") or not state.get("enabled"):
+                        raise RuntimeError("请核对设备连接及实际使能状态")
+                    return self._disable_in_alarm(state)
+            if self.hardware and not self.armed and (self.fault or self.stop_unconfirmed):
+                # An explicit disable after a driver fault must take the same
+                # verified stop path as the Stop button. The plugin rejects
+                # ordinary power commands while its fault latch is still set.
+                s = self.transport.read()
+                if (
+                    not s.get("connected")
+                    or s.get("robot_mode") not in (4, 5)
+                    or s.get("drag")
+                    or s.get("jog")
+                    or s.get("running")
+                    or s.get("paused")
+                    or s.get("feedback_frozen")
+                    or s.get("feedback_age", 1) >= 0.12
+                ):
+                    raise RuntimeError("失能前未确认设备静止，请核实现场并点击停止恢复")
+                self._hold("disable after fault", recover=True)
+                self.fault = ""
+            elif self.active or self.jog_session or self.armed:
                 self._hold("disable")
             try:
                 self._power(False)
@@ -480,7 +595,7 @@ class Controller(Motions, Configuration):
         self.armed = False
         self._stop_latched = True
         self._generation += 1
-        self.stream = None
+        self.jog_session = None
         if self.hardware and self.active and not self.stopping.is_set():
             admission.cancel_pending()
         try:
@@ -562,6 +677,7 @@ class Controller(Motions, Configuration):
             "robot_mode",
             "device_mode",
             "firmware_motion",
+            "controller_alarm",
             "ros2_control",
             "positions",
             "target_positions",
@@ -574,7 +690,9 @@ class Controller(Motions, Configuration):
             time=time.time(),
             reason=str(reason),
             motion_id=(self.active or {}).get("id"),
-            firmware_id=self._ticket if self.hardware and self.active else None,
+            firmware_id=self._ticket
+            if self.hardware and self.active
+            else (self.jog_session or {}).get("ticket"),
             frames_revision=self.model.revision,
             feedback=copy.deepcopy({k: sample[k] for k in fields if k in sample}),
         )
@@ -636,7 +754,11 @@ class Controller(Motions, Configuration):
     def _run(self):
         last = time.monotonic()
         publish = last
-        while not self.closed.wait(0.008):
+        # Match the 125 Hz manager without accumulating the time spent in
+        # state publication and control work. Never replay missed ticks.
+        period = 0.008
+        deadline = last + period
+        while not self.closed.wait(max(0.0, deadline - time.monotonic())):
             now = time.monotonic()
             try:
                 self._tick(now, max(0.001, min(0.04, now - last)))
@@ -652,12 +774,16 @@ class Controller(Motions, Configuration):
                 with self._lock:
                     if self.closed.is_set():
                         return
-                    if self.armed or self.active or self.stream:
+                    if self.armed or self.active or self.jog_session:
                         self._abort(str(exc))
                     elif self.fault != str(exc):
                         self.fault = str(exc)
                         self._event(str(exc), "error")
             last = now
+            deadline += period
+            finished = time.monotonic()
+            if deadline <= finished:
+                deadline += (int((finished - deadline) / period) + 1) * period
 
     def start(self):
         for fn in (self._beat, self._run):
@@ -672,7 +798,7 @@ class Controller(Motions, Configuration):
             if self.closed.is_set():
                 return
             self.closed.set()
-            if self.writable and (self.armed or self.active or self.stream):
+            if self.writable and (self.armed or self.active or self.jog_session):
                 self._hold("shutdown")
         for t in self._threads:
             t.join(timeout=2.0)

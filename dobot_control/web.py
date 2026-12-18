@@ -3,13 +3,11 @@
 import asyncio
 import base64
 import re
-import json
 import time
 from importlib.resources import files
 
 from aiohttp import web
 from robot_application_toolkit.control_transport import finite_json
-from . import clearance
 
 
 ROUTES = {
@@ -32,11 +30,8 @@ ROUTES = {
         for action in ("begin", "capture", "remove", "solve", "cancel", "save")
     },
     "trajectory": "trajectory",
-    "stream/joints": "servo_joints",
-    "stream/tcp": "servo_pose",
-    "stream/twist": "servo_twist",
+    "jog": "native_jog",
 }
-STREAM = {"joints": "servo_joints", "tcp": "servo_pose", "twist": "servo_twist"}
 
 
 def _packet_age(state):
@@ -103,8 +98,12 @@ def create_app(robot, *, allow_motion=False):
             client.server_instance = verified_instance or robot.server_instance
             # A stop must not wait behind a slow enable or require a fresh
             # sample. Pin it to a previously verified writable service only.
-            if operation == "stop" and verified_instance:
-                return client.stop()
+            if operation in ("stop", "disable") and verified_instance:
+                if payload:
+                    raise ValueError("停止和失能不接受运动参数")
+                return client.stop() if operation == "stop" else client.disable()
+            if operation == "native_jog" and verified_instance and set(payload) == {"finish_drag"}:
+                return client._rpc("movej", {"jog": {"finish": payload["finish_drag"]}})
             info = information(client)
             if not info["dashboard_writable"]:
                 raise PermissionError("Dashboard is read-only")
@@ -114,10 +113,18 @@ def create_app(robot, *, allow_motion=False):
                 confirmed = payload.pop("workspace_confirmed", False)
                 if info["backend"] == "hardware" and confirmed is not True:
                     raise PermissionError("Confirm the workspace before enabling hardware")
+            if operation == "native_jog":
+                if "native_jog" not in info["capabilities"] or set(payload) != {"jog"}:
+                    raise PermissionError("未开启原生点动")
+                return client._rpc("movej", payload)
             if operation == "wide_joint":
                 if "wide_joint" not in info["capabilities"] or info["backend"] != "hardware":
                     raise PermissionError("This instance has no wide travel authorization")
                 return client._rpc("movej", {"wide": payload})
+            if operation in ("movej", "movel") and "point_id" in payload:
+                if "point_motion" not in info["capabilities"] or set(payload) != {"point_id"}:
+                    raise PermissionError("需要生效的路径预检")
+                return client._rpc(operation, payload)
             if operation == "hold_reference":
                 if "adopt_verified_stop" not in info["capabilities"] or set(payload) != {
                     "candidate",
@@ -137,6 +144,15 @@ def create_app(robot, *, allow_motion=False):
             return web.Response(
                 body=resources.joinpath("assets/model/m1pro.urdf").read_bytes(),
                 content_type="application/xml",
+            )
+        if "mesh" in request.match_info:
+            name = request.match_info["mesh"]
+            if name not in {"base_link.STL", "Link1.STL", "Link2.STL", "Link3.STL", "Link4.STL"}:
+                raise web.HTTPNotFound()
+            return web.Response(
+                body=resources.joinpath("assets/model/meshes", name).read_bytes(),
+                content_type="model/stl",
+                headers={"Cache-Control": "no-cache"},
             )
         filename = request.match_info["filename"]
         if not re.fullmatch(r"[a-zA-Z0-9._-]+\.(?:js|txt|css)", filename):
@@ -225,17 +241,21 @@ def create_app(robot, *, allow_motion=False):
             raise web.HTTPUnsupportedMediaType()
         try:
             payload = await request.json()
+            if request.path == "/api/point-preview":
+                if not isinstance(payload, dict):
+                    raise ValueError("需要目标和速度")
+                finite_json(payload)
+                result = await asyncio.to_thread(
+                    robot._rpc, "preview_cartesian_path", {"point_target": payload}
+                )
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
             flange = request.path == "/api/flange-preview"
             key = "xyzr_si" if flange else "waypoints"
             if not isinstance(payload, dict) or set(payload) != {key}:
                 raise ValueError(f"Expected only {key}")
             finite_json(payload)
 
-            def inspect():
-                operation = clearance.preview_flange if flange else clearance.preview
-                return operation(information(robot), robot.query_state(), payload[key])
-
-            data = await asyncio.to_thread(inspect)
+            data = await asyncio.to_thread(robot._rpc, "preview_cartesian_path", payload)
             return web.json_response(data, headers={"Cache-Control": "no-store"})
         except (TypeError, ValueError, OverflowError, RuntimeError, OSError) as exc:
             return web.json_response({"detail": str(exc)}, status=409)
@@ -291,37 +311,18 @@ def create_app(robot, *, allow_motion=False):
             await asyncio.gather(sender, return_exceptions=True)
         return ws
 
-    async def stream(request):
-        check_origin(request)
-        if (await asyncio.to_thread(information, robot)).get("backend") != "sim":
-            raise web.HTTPForbidden(text="hardware HTTP is read-only")
-        ws = web.WebSocketResponse(max_msg_size=16384)
-        await ws.prepare(request)
-        async for msg in ws:
-            if msg.type != web.WSMsgType.TEXT:
-                break
-            try:
-                data = json.loads(msg.data)
-                if not isinstance(data, dict):
-                    raise ValueError("expected a JSON object")
-                operation = STREAM[data.pop("type")]
-                result = await asyncio.to_thread(mutate, operation, data)
-                await ws.send_json(result)
-            except (KeyError, TypeError, ValueError, RuntimeError, OSError, OverflowError) as exc:
-                await ws.send_json({"accepted": False, "error": str(exc)})
-        return ws
-
     app.router.add_get("/", index)
     app.router.add_get("/web_assets/{filename}", resource)
     app.router.add_get("/robot/model.urdf", resource)
+    app.router.add_get("/robot/meshes/{mesh}", resource)
     app.router.add_get("/api/calibration/{job_id}/files/{file}", download)
     app.router.add_get("/api/{name:info|frames|state|settings|calibration|diagnostics}", read)
     app.router.add_get("/api/{name:motion}s/{id}", read)
     app.router.add_post("/api/joint-preview", inspect_preview)
+    app.router.add_post("/api/point-preview", inspect_preview)
     app.router.add_post("/api/flange-preview", inspect_preview)
     app.router.add_post("/api/{path:.*}", write)
     app.router.add_get("/ws/state", states)
-    app.router.add_get("/ws/control", stream)
     return app
 
 
@@ -341,7 +342,7 @@ def main():
     """Independent ROS client. Its exit does not own the control service."""
     import argparse
     from rclpy.utilities import remove_ros_args
-    from robot_application_toolkit.ros_state import RosRobotClient
+    from .client import M1RosClient
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
@@ -350,7 +351,7 @@ def main():
     parser.add_argument("--port", type=int, default=8096)
     args = parser.parse_args(remove_ros_args()[1:])
     namespace = "/" + args.namespace.strip("/")
-    with RosRobotClient(
+    with M1RosClient(
         namespace, node_name="dashboard", node_namespace=namespace, timeout=5.0
     ) as client:
         run(client, args.port, allow_motion=args.allow_motion)

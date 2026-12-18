@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import admission, model as m, protocol, wide
+from . import admission, model as m, protocol, wide, point
 
 # Retain the original import path for existing ROS integrations.
 from .admission import (
@@ -25,7 +25,7 @@ from .admission import (
     cancel_generation as _generation,
     cancel_pending,
 )
-from .clearance import require_clear
+from .jog import NativeJog
 from .hardware import Hardware, MotionSpeeds, STEP, STEP_OBSERVATION, WIDE_FREEZE, compatible, idle
 from .vertical import VerticalStroke
 
@@ -41,9 +41,9 @@ __all__ = [
     "cancel_pending",
 ]
 
-_PENDING = ("prepared", "preflight", "running")
-_REST_SPEED = (0.012, 0.012, 0.003, 0.09)
-_REST_RANGE = (0.0003, 0.0003, 0.00005, 0.0005)
+_PENDING = ("prepared", "preflight", "running", "tracking")
+_REST_RANGE = m.REST_RANGE
+_SETTLE_MS = 120
 
 
 class _AwaitMeasurement(RuntimeError):
@@ -57,7 +57,16 @@ class Backend:
         if (
             not isinstance(config, dict)
             or set(config)
-            - {"backend", "allow_motion", "host", "vertical", "wide_motion", "workspace"}
+            - {
+                "backend",
+                "allow_motion",
+                "host",
+                "vertical",
+                "wide_motion",
+                "workspace",
+                "point_motion",
+                "native_jog",
+            }
             or config.get("backend") not in ("sim", "hardware")
             or type(config.get("allow_motion", False)) is not bool
         ):
@@ -77,13 +86,22 @@ class Backend:
         self._released = False
         self._attach_rest = None
         self.workspace_spec = config.get("workspace")
-        self.workspace = wide.Workspace.parse(self.workspace_spec, config.get("host"))
+        self.point_allowed = config.get("point_motion", False)
+        self.jog_allowed = config.get("native_jog", False)
+        if type(self.jog_allowed) is not bool or (self.jog_allowed and not self.point_allowed):
+            raise ValueError("Native jog requires explicit point motion")
+        if type(self.point_allowed) is not bool or (self.point_allowed and not self.wide_allowed):
+            raise ValueError("Invalid point motion configuration")
+        self.workspace = point.workspace_for(
+            self.workspace_spec, config.get("host"), self.point_allowed
+        )
         if self.workspace and not self.wide_allowed:
             raise ValueError("A workspace requires explicit wide motion")
         if self.stroke and not self.stop_recovery_supported:
             raise ValueError("A vertical stroke requires a paired writable manager")
         self.stroke_index = 0
         self._stop_proof = None
+        self._alarm_disable_id = None
         self._interrupted_move = None
         self._verified_hold = None
         self._stop_candidate = None
@@ -100,7 +118,9 @@ class Backend:
         self.q = [0.0, 0.8, 0.12, 0.0]
         self.dq = [0.0] * 4
         self.reference = self.q.copy()
-        self.rate_limits = [2 * v for v in m.RATE]
+        # Simulation plant limits reflect the declared model; the planner
+        # retains its independent, conservative default velocity profile.
+        self.rate_limits = [v for _, _, v in m.BOUNDS]
         self.last = time.monotonic()
         self.anchor = None
         self._epoch = secrets.randbits(48) + 1
@@ -108,7 +128,9 @@ class Backend:
         self._prepared = None
         self._exchange = None
         self._input = "waiting"
+        self._activation_hold = None
         self._worker = None
+        self.native_jog = None
         self._mutex = threading.Lock()
         self._task = dict(id=0, status="idle", positions=[], error="")
         self.device = None
@@ -158,7 +180,7 @@ class Backend:
             not self.stop_recovery_supported
             or self.armed
             or not changes.get(admission.TICKET)
-            or changes[admission.TICKET][0] != admission.RECOVER
+            or changes[admission.TICKET][0] not in admission.RECOVERY_OPS
         ):
             raise RuntimeError("Only explicit M1 Pro stop recovery is available")
         self.configure_parameters(changes)
@@ -286,7 +308,9 @@ class Backend:
             and self._task["id"]
             and self._source == self._admission_source
         )
-        if not (idle(s) or ongoing) or not compatible(s):
+        # Mode 9 overrides normal idle/running flags. A signed stop can
+        # still attempt ResetRobot; only subsequent *idle* feedback proves it.
+        if not (idle(s) or ongoing or s["robot_mode"] == 9) or not compatible(s):
             raise RuntimeError("Verify motion ownership and stable M1 Pro feedback")
         return s
 
@@ -303,14 +327,26 @@ class Backend:
                 raise RuntimeError("wait for simulated joints to settle")
             self.rate_limits = limits
             return
-        op, identifier, expires, target, generation = admission.verify(
+        op, identifier, expires, target, generation, acc_j = admission.verify(
             changes, self.key, self._epoch
         )
+        if op in (admission.UPDATE, admission.RELEASE):
+            if (
+                self.native_jog is None
+                or not self.armed
+                or self.fault
+                or generation != self._cancel_epoch
+            ):
+                raise RuntimeError("没有活动的点动")
+            self.native_jog.update(op, target, expires)
+            return
         if self._task["status"] in _PENDING:
             raise RuntimeError("single-flight hardware already busy")
         s = self.device.read()
-        if op == admission.RECOVER and self.armed:
+        if op in admission.RECOVERY_OPS and self.armed:
             raise RuntimeError("Use normal stop while armed")
+        if op == admission.ALARM_DISABLE and (s["robot_mode"] != 9 or not s["enabled"]):
+            raise RuntimeError("报警状态已变化，请核对使能状态")
         if op == admission.ADOPT_STOP:
             if (
                 not self._candidate_valid(s)
@@ -324,23 +360,63 @@ class Backend:
             self._stop_candidate = None
             self._epoch = secrets.randbits(48) + 1
             return
-        if op in admission.MOVES:
+        if op in admission.JOG:
+            if (
+                not self.point_allowed
+                or not self.jog_allowed
+                or self._input != "idle"
+                or not self.armed
+                or self.fault
+                or not s["enabled"]
+                or not idle(s)
+                or not compatible(s)
+                or wide.setup_issue(s)
+                or self.anchor is None
+                or not m.near(target, self.anchor, wide.CORRIDOR)
+                or not m.near(target, s["positions"])
+                or not self.workspace.containing(target)
+            ):
+                raise RuntimeError("请先核实点动起点")
+            self.native_jog = NativeJog(
+                admission.JOG[op], target, self.device, self.workspace, generation, identifier
+            )
+            self._task = self.native_jog.task
+            self.device.wide_fault = None
+            self._input = "jogging"
+            self._start_q = target.copy()
+            self._permit = None
+            self._interrupted_move = self._verified_hold = self._stop_candidate = None
+        elif op in admission.MOVES:
             q = m.checked(target)
-            require_clear(s["positions"], q)
             move = None
             if op in admission.WIDE:
                 if not self.wide_allowed:
                     raise RuntimeError("Single-axis travel was not enabled on the manager")
                 axis, speed_j = admission.WIDE[op]
-                move = wide.WideMove.validate(
-                    axis,
-                    q,
-                    self.wide_anchor,
-                    s,
-                    hold=self.anchor,
-                    workspace=self.workspace,
-                    speed_j=speed_j,
-                )
+                if axis == 0:
+                    if not self.point_allowed:
+                        raise RuntimeError("Point motion is disabled")
+                    move = point.validate_move(
+                        q,
+                        self.wide_anchor,
+                        s,
+                        self.anchor,
+                        self.workspace,
+                        speed_j,
+                        straight=op in admission.LINEAR,
+                        acc_j=acc_j,
+                    )
+                else:
+                    move = wide.WideMove.validate(
+                        axis,
+                        q,
+                        self.wide_anchor,
+                        s,
+                        hold=self.anchor,
+                        workspace=self.workspace,
+                        speed_j=speed_j,
+                        acc_j=acc_j,
+                    )
             if self._input != "idle":
                 raise RuntimeError("select a fresh position controller with a measured hold first")
             if m.near(q, s["positions"]) or m.near(q, self.reference):
@@ -348,6 +424,8 @@ class Backend:
                     "endpoint must differ from the held position by more than settling tolerance"
                 )
             if self.stroke:
+                if acc_j is not None:
+                    raise ValueError("Performance stroke uses its own acceleration")
                 self.stroke.check(s)
                 self.stroke.endpoint(s["positions"], q, self.stroke_index)
             if (
@@ -364,12 +442,17 @@ class Backend:
                 or (
                     self.wide_allowed
                     and not wide.path_allowed(
-                        self.wide_anchor, s["positions"], q, self.anchor, self.workspace
+                        self.wide_anchor,
+                        s["positions"],
+                        q,
+                        self.anchor,
+                        self.workspace,
                     )
                 )
                 or (self.workspace and wide.setup_issue(s))
             ):
                 raise RuntimeError("endpoint outside current M1 Pro commissioning envelope")
+            start = m.measured(s["positions"])
             self._input = "consumed"
             self._interrupted_move = self._verified_hold = self._stop_candidate = None
             self._task = dict(id=identifier, status="prepared", error="", positions=q)
@@ -377,11 +460,15 @@ class Backend:
                 self._task.update(axis=move.axis, speed_j=move.speed, acc_j=move.acceleration)
                 self.device.wide_fault = None
                 self.device.wide_move = move
+            elif acc_j is not None:
+                self._task["acc_j"] = acc_j
             self._expires = expires
-            self._start_q = m.checked(s["positions"])
+            self._start_q = start
             self._permit = None
         elif op == admission.ATTACH:
-            if not self._attachable(s) or not m.near(s["positions"], m.checked(target)):
+            if not self._attachable(s) or not m.near(
+                m.feedback_reference(s["positions"], margin=m.POWER_SHIFT), m.checked(target)
+            ):
                 raise RuntimeError("Powered drive is no longer idle at the reviewed position")
             self._permit = (op, expires)
         else:
@@ -390,11 +477,12 @@ class Backend:
             self._permit = (op, expires)
         self._cancel_epoch = generation
         self._admission_op = op
+        self._admission_id = identifier
         self._stop_proof = None
         self._admission_source = (s["feedback_generation"], s["takeover_generation"])
         self._admission_position = list(s["positions"])
         self._admission_enabled = s["enabled"]
-        self._epoch = secrets.randbits(48) + 1
+        self._epoch = identifier if self.native_jog else secrets.randbits(48) + 1
 
     def _before_send(self):
         if self._cancel_epoch != _generation():
@@ -418,9 +506,9 @@ class Backend:
         if self._admission_op in admission.WIDE:
             self._check_wide(s)
             if not m.near(self.device.wide_move.start, s["positions"]):
-                raise RuntimeError("Single-axis start changed")
+                raise RuntimeError("Reviewed start changed")
         if self._admission_op in admission.MOVES:
-            require_clear(s["positions"], self._task["positions"])
+            m.measured(s["positions"])
         if self.wide_allowed and self._admission_op in admission.MOVES:
             if self.workspace and wide.setup_issue(s):
                 raise RuntimeError(wide.setup_issue(s))
@@ -451,10 +539,10 @@ class Backend:
         if s["feedback_clock"]["freeze_faults"] or s["feedback_generation"] != 1:
             raise RuntimeError("Benchmark interrupted by long freeze or reconnected feedback")
 
-    def _check_wide(self, s):
+    def _check_wide(self, s, *, running=False):
         if self.device.wide_move is None or self.device.wide_fault:
             raise RuntimeError(self.device.wide_fault or "Single-axis permission withdrawn")
-        self.device.wide_move.check(s)
+        self.device.wide_move.check(s, running=running)
 
     def _sample_sim(self):
         now = time.monotonic()
@@ -485,6 +573,12 @@ class Backend:
     def _foreign(s):
         return s["drag"] or s["jog"] or s["robot_mode"] in (6, 8, 11)
 
+    def _finish_meter(self):
+        capture = self.device.motion_speeds
+        self.device.motion_speeds = None
+        if capture is not None and capture.ticket == self._task["id"]:
+            self._task["measured_speeds"] = capture.snapshot
+
     def _monitor(self, s):
         if self._source != (s["feedback_generation"], s["takeover_generation"]):
             raise RuntimeError("hardware connection or physical authority changed")
@@ -495,33 +589,34 @@ class Backend:
                 self.device.wide_fault = WIDE_FREEZE
                 raise RuntimeError(WIDE_FREEZE)
             raise RuntimeError("source_timestamp_frozen over 500 ms")
+        if self.native_jog is not None:
+            if self.native_jog.monitor(s):
+                self.anchor = m.measured(self.native_jog.sent)
+                self.native_jog = None
+                self._epoch = secrets.randbits(48) + 1
+                self._input = "consumed"
+            return
         if self._foreign(s) or s["paused"] or s["errors"] or not compatible(s) or not s["enabled"]:
             raise RuntimeError("M1 Pro feedback or mode interlock changed")
+        status = self._task["status"]
         if self.stroke:
             self._stroke_guard(s)
         elif self.device.wide_move is not None:
-            self._check_wide(s)
-        elif not m.near(
-            m.checked(s["positions"]), self.anchor, STEP_OBSERVATION if self.wide_allowed else STEP
-        ):
-            raise RuntimeError("measured positions outside commissioning envelope")
-        elif self.wide_allowed and not all(
-            wide.inside(self.wide_anchor, s[k], workspace=self.workspace)
-            for k in ("positions", "target_positions")
-        ):
-            raise RuntimeError("Fine motion left the permitted travel envelope")
-        status = self._task["status"]
-        if self.workspace and status in _PENDING:
-            horizontal = any(
-                abs(self._task["positions"][i] - self._start_q[i]) > wide.HOLD_NOISE[i]
-                for i in (0, 1)
+            self._check_wide(s, running=status == "running")
+        else:
+            reference = (
+                m.feedback_reference(s["positions"])
+                if status == "running"
+                else m.measured(s["positions"])
             )
-            if (
-                horizontal
-                and min(s["positions"][2], s["target_positions"][2])
-                < wide.HORIZONTAL_CLEARANCE - wide.HOLD_NOISE[2]
+            if not m.near(reference, self.anchor, STEP_OBSERVATION if self.wide_allowed else STEP):
+                raise RuntimeError("measured positions outside commissioning envelope")
+            if self.wide_allowed and not all(
+                wide.inside(self.wide_anchor, s[k], workspace=self.workspace)
+                for k in ("positions", "target_positions")
             ):
-                raise RuntimeError("Horizontal motion fell below the commissioned clearance")
+                raise RuntimeError("Fine motion left the permitted travel envelope")
+        if self.workspace and status in _PENDING:
             if (
                 s.get("robot_type") != 4
                 or s.get("payload_kg") != 0
@@ -559,7 +654,7 @@ class Backend:
             and idle(s)
             and m.near(s["positions"], target)
             and m.near(s["target_positions"], target)
-            and m.near(s["velocities"], [0.0] * 4, _REST_SPEED)
+            and m.near(s["velocities"], [0.0] * 4, m.REST_SPEED)
         ):
             if (
                 self._settled is None
@@ -571,11 +666,8 @@ class Backend:
                     s["positions"],
                     s["feedback_clock"]["duplicates"],
                 )
-            if s["timestamp_ms"] - self._settled[0] >= 120:
-                capture = self.device.motion_speeds
-                self.device.motion_speeds = None
-                if capture is not None and capture.ticket == self._task["id"]:
-                    self._task["measured_speeds"] = capture.snapshot
+            if s["timestamp_ms"] - self._settled[0] >= _SETTLE_MS:
+                self._finish_meter()
                 self._task["status"] = "succeeded"
                 if self.wide_allowed:
                     self.anchor = list(target)
@@ -587,6 +679,10 @@ class Backend:
             self._settled = None
 
     def _failure(self, reason):
+        if self.native_jog is not None:
+            self.native_jog.release()
+            if self.native_jog.started is not None and not self._task["stop_confirmed"]:
+                self.unconfirmed = True
         self.fault = str(reason)
         if self._task["status"] in _PENDING:
             capture = self.device.motion_speeds if self.device else None
@@ -598,7 +694,9 @@ class Backend:
             ):
                 self._task["first_repeat"] = capture.first_repeat
                 if (
-                    self.device.wide_move
+                    self.native_jog is None
+                    and self.device.wide_move
+                    and self.device.wide_move.axis != 0
                     and self._task.get("acknowledged")
                     and self.fault == WIDE_FREEZE
                     and self.device.wide_fault == WIDE_FREEZE
@@ -606,6 +704,8 @@ class Backend:
                 ):
                     self._interrupted_move = (self.device.wide_move, capture.ticket)
             self._task.update(status="aborted", error=self.fault)
+            if capture and capture.ticket == self._task["id"]:
+                self._finish_meter()
 
     def _external_power(self, s):
         """An enabled device is not necessarily an enabled ROS controller."""
@@ -690,7 +790,7 @@ class Backend:
                     feedback_issue=self.device.clock.issue or self.device.last_issue,
                     errors=[str(exc)],
                 )
-            teaching = self._foreign(data)
+            teaching = self._foreign(data) and not self.device.local_jog
         errors = list(data["errors"])
         if self._stop_candidate:
             try:
@@ -701,6 +801,13 @@ class Backend:
                 self._stop_candidate = None
         if self.fault and self.fault not in errors:
             errors.append(self.fault)
+        # ros2_control and the Dashboard always receive the untouched encoders.
+        # A separate start reference is for preflight and hold comparisons only.
+        raw = data.pop("raw_positions", None)
+        if raw is not None:
+            data["control_positions"] = data["positions"]
+            data["positions"] = raw
+            data["target_positions"] = data.pop("raw_target_positions")
         return dict(
             data,
             errors=errors,
@@ -713,8 +820,11 @@ class Backend:
             driver_monotonic=time.monotonic(),
             firmware_epoch=self._epoch,
             firmware_input=self._input,
+            alarm_disable_id=self._alarm_disable_id,
             vertical_stroke=self.stroke.snapshot() if self.stroke else None,
             wide_motion=self.wide_allowed,
+            point_motion=self.point_allowed,
+            native_jog=self.jog_allowed,
             workspace_spec=self.workspace_spec,
             wide_anchor=self.wide_anchor,
             fine_anchor=self.anchor,
@@ -777,8 +887,9 @@ class Backend:
                     )
                     # STEP bounds one motion, not the next operator's starting
                     # pose. End only a clean, verified wide-mode fine session.
-                    # The cumulative workcell, interrupted moves and the
+                    # Explicit workcell limits, interrupted moves and the
                     # separate fixed commissioning/benchmark scopes stay fenced.
+                    self.device.power_hold = None
                     self._released = True
                     if (
                         self.wide_allowed
@@ -813,7 +924,11 @@ class Backend:
             if self.anchor is not None or not m.near(before["positions"], self.stroke.origin):
                 raise RuntimeError("Require a new session at the approved initial position")
         self._before_send()
-        q = m.checked(before["positions"])
+        q = (
+            m.checked(m.feedback_reference(before["positions"], margin=m.POWER_SHIFT))
+            if (not self.stroke and (attaching or not before["enabled"]))
+            else m.measured(before["positions"])
+        )
         if attaching and not self._attachable(before):
             raise RuntimeError("Drive changed during stationary verification")
         if self.workspace and wide.setup_issue(before):
@@ -834,7 +949,7 @@ class Backend:
                 not idle(latest)
                 or not compatible(latest)
                 or latest["enabled"] != before["enabled"]
-                or not m.near(q, latest["positions"])
+                or not m.near(before["positions"], latest["positions"])
                 or time.monotonic() >= permit[1]
             ):
                 raise RuntimeError("hardware changed before enable")
@@ -846,11 +961,19 @@ class Backend:
                 after = self.device.dashboard(
                     "EnableRobot", send_before=permit[1], guard=self._before_send
                 )
-            if not compatible(after) or not m.near(q, after["positions"]):
+            tolerance = m.TOL if latest["enabled"] else m.POWER_SHIFT
+            if not compatible(after) or not m.near(
+                latest["positions"], after["positions"], tolerance
+            ):
                 raise RuntimeError("unexpected pose after enabling")
             self._source = self._admission_source
             self._armed_freeze_faults = after["feedback_clock"]["freeze_faults"]
-            self.reference = m.checked(after["positions"])
+            if self.stroke or (latest["enabled"] and not attaching):
+                self.reference = m.measured(after["positions"])
+            else:
+                self.reference = self.device.capture_power_hold(after)
+            if self.workspace and not self.workspace.containing(self.reference):
+                raise RuntimeError("使能后的实测位置不在指定工作区内")
             self._input = "waiting"
             if self.anchor is None:
                 self.anchor = self.reference.copy()
@@ -872,10 +995,18 @@ class Backend:
             elif "axis" in task:
                 move = self.device.wide_move
                 if move is None or list(move.target) != task["positions"]:
-                    raise RuntimeError("Single-axis permission withdrawn")
+                    raise RuntimeError("Motion permission withdrawn")
                 command = self.device.prepare_wide(move)
+                if move.line:
+
+                    def guard():
+                        if self._task is not task or self.device.wide_move is not move:
+                            raise RuntimeError("Linear review withdrawn")
+                        self._before_send()
+
+                    protocol.verify_line(self.device.host, move, send_before=expires, guard=guard)
             else:
-                command = self.device.prepare(task["positions"], self.anchor)
+                command = self.device.prepare(task["positions"], self.anchor, task.get("acc_j", 1))
             if time.monotonic() >= expires:
                 raise TimeoutError("endpoint expired during preflight")
             prepared = protocol.MotionExchange(self.device.host, command)
@@ -891,6 +1022,9 @@ class Backend:
             prepared.wait_for_reply(expires)
 
     def _cancel_exchange(self):
+        if self.native_jog:
+            self.native_jog.close()
+            self.native_jog = None
         with self._mutex:
             exchange = self._exchange or self._prepared
             self._exchange = self._prepared = None
@@ -899,20 +1033,43 @@ class Backend:
         if exchange is not None and not isinstance(exchange, Exception):
             exchange.cancel()
 
+    def _monitor_jog(self, s):
+        if (
+            self._source != (s["feedback_generation"], s["takeover_generation"])
+            or self._source != self._admission_source
+            or self._foreign(s)
+            or self.device.wide_fault
+            or not compatible(s)
+            or s["feedback_clock"]["freeze_faults"] != self._armed_freeze_faults
+        ):
+            raise RuntimeError("点动反馈或控制状态已改变")
+        if self.device.wide_move:
+            self._check_wide(s)
+
     def command(self, target):
         if not self.armed or not self.writable or self.closed:
             raise RuntimeError("M1 Pro command gate is closed")
-        q = m.checked(target)
         if self.sim:
-            self.reference = q
+            self.reference = m.checked(target)
             return
         if self._input == "waiting":
-            # Activation has to write the current measured hold before any
-            # permit is issued. Never let a cached command arm a new endpoint.
-            if not m.near(q, self.q):
+            # ros2_control seeds each newly claimed command interface with an
+            # encoder sample. It may sit a few counts beyond an exact endpoint.
+            # Only this inert hold (and its identical repeats) is feedback.
+            hold = m.measured(self.device.power_position(self.data, m.vector(target)))
+            if not m.near(hold, self.q):
                 raise RuntimeError("position controller did not start at the measured hold")
-            self.reference = q
+            self.reference = hold
+            self._activation_hold = tuple(target)
             self._input = "idle"
+            return
+        if self._activation_hold is not None and tuple(target) == self._activation_hold:
+            return
+        self._activation_hold = None
+        q = m.checked(target)
+        if self.native_jog:
+            self.reference = q
+            self.native_jog.write(q, self._monitor_jog)
             return
         task = self._task
         if task["status"] == "prepared" and q == task["positions"]:
@@ -933,7 +1090,7 @@ class Backend:
             # Never write it to the device and never track unapproved targets.
             if task["status"] not in ("preflight", "running") and m.near(q, self.q):
                 return
-            raise RuntimeError("forward target has no matching one-shot authorization")
+            raise RuntimeError("position target has no matching one-shot authorization")
         if task["status"] != "preflight":
             return
         if self.data.get("feedback_frozen"):
@@ -961,6 +1118,7 @@ class Backend:
                 else (task.get("speed_j", 1), task.get("acc_j", 1))
             )
             capture = MotionSpeeds(task["id"], s, ratios)
+            capture.window.linear = self._admission_op in admission.LINEAR
             self.device.motion_speeds = capture
             try:
                 pending.send_once(send_before=self._expires, guard=self._before_send)
@@ -972,7 +1130,13 @@ class Backend:
                 with self._mutex:
                     self._prepared = pending
                 return
-            self._deadline = time.monotonic() + 5.0
+            move = self.device.wide_move
+            duration = (
+                point.timeout(move.start, move.target, move.speed, bool(move.line))
+                if move and not move.axis
+                else 5.0
+            )
+            self._deadline = time.monotonic() + duration
             self._settled = None
             task.update(status="running", acknowledged=False)
         except (RuntimeError, OSError, ValueError) as exc:
@@ -988,6 +1152,54 @@ class Backend:
         if self.armed and self._task["status"] in _PENDING:
             self.stop()
         self.reference = self.q.copy()
+
+    def _disable_in_alarm(self, deadline):
+        """A confirmed power-off does not acknowledge or clear a controller alarm."""
+
+        def guard():
+            if self._cancel_epoch != _generation() or time.monotonic() >= deadline:
+                raise RuntimeError("报警失能请求已失效")
+            s = self.device.stop_evidence(self._admission_source)
+            if (
+                s["robot_mode"] != 9
+                or not s["enabled"]
+                or s["feedback_frozen"]
+                or s["feedback_age"] >= 0.12
+                or s["running"]
+                or s["paused"]
+                or not m.near(s["positions"], self._admission_position, _REST_RANGE)
+            ):
+                raise RuntimeError("未确认报警中的设备已静止，无法失能")
+            return s
+
+        first = guard()
+        # Use the same stable-position evidence as external attachment.
+        # An isolated noisy velocity sample must not prevent power-off.
+        while guard()["timestamp_ms"] - first["timestamp_ms"] < _SETTLE_MS:
+            time.sleep(0.008)
+        stopped = self.device.dashboard("DisableRobot", send_before=deadline, guard=guard)
+        if self._admission_source != (
+            stopped["feedback_generation"],
+            stopped["takeover_generation"],
+        ):
+            raise RuntimeError("失能期间反馈来源改变")
+        self._alarm_disable_id = self._admission_id
+        self.device.power_hold = None
+        self._released = True
+        self.armed = False
+        if idle(stopped) and compatible(stopped):
+            self.device.mark_control(False)
+            self.fault = ""
+            self.unconfirmed = False
+            self._stop_proof = (
+                self._admission_source,
+                stopped["timestamp_ms"],
+                stopped["positions"],
+            )
+        else:
+            self.fault = "驱动已失能，控制器报警仍在，请排除报警后确认停止"
+            self.unconfirmed = True
+            self.device.mark_control(True)
 
     def stop(self):
         self._stop_proof = None
@@ -1005,6 +1217,7 @@ class Backend:
         self._input = "waiting"
         permit, self._permit = self._permit, None
         pending_at_stop = self._task["status"] in _PENDING
+        jog = self.native_jog
         self._cancel_exchange()
         wide_move = self.device.wide_move if self.device else None
         if self.device:
@@ -1014,6 +1227,9 @@ class Backend:
         if self.sim:
             self.armed = False
             self.dq = [0.0] * 4
+            return
+        if permit and permit[0] == admission.ALARM_DISABLE:
+            self._disable_in_alarm(permit[1])
             return
         recovering = bool(permit and permit[0] == admission.RECOVER)
         if recovering:
@@ -1044,12 +1260,20 @@ class Backend:
                 else lambda: self.device.stop_evidence(ownership),
             )
             self.device.stop_evidence(ownership)
+            if jog and jog.started is not None and not jog.done.is_set():
+                raise RuntimeError("点动停止线程未结束")
+            if (
+                jog
+                and jog.started is not None
+                and self.workspace.containing(m.feedback_reference(stopped["positions"]))
+            ):
+                self.anchor = m.feedback_reference(stopped["positions"])
             if (
                 wide_move
                 and wide.inside(self.wide_anchor, stopped["positions"], workspace=self.workspace)
                 and not self.device.wide_fault
             ):
-                self.anchor = list(stopped["positions"])
+                self.anchor = m.feedback_reference(stopped["positions"])
             self.device.mark_control(False)
             self.unconfirmed = False
             self.fault = ""

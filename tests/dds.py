@@ -22,7 +22,7 @@ def test_installed_controller(tmp_path):
     from geometry_msgs.msg import PoseStamped
     from rclpy.qos import qos_profile_sensor_data
     from robot_application_toolkit.ros_state import RosRobotClient
-    from robot_application_toolkit.check import validate_snapshot
+    from dds_support import assert_sim_snapshot
     from robot_application_toolkit.client import RobotClient
 
     with socket.socket() as sock:
@@ -59,7 +59,7 @@ def test_installed_controller(tmp_path):
                 "forward_position_controller": "inactive",
                 "joint_trajectory_controller": "inactive",
             }
-            assert not validate_snapshot(info, client.query_state())
+            assert_sim_snapshot(info, client.query_state())
             assert not client.state()["enabled"]
             from dobot_control.trial import trial
 
@@ -88,7 +88,11 @@ def test_installed_controller(tmp_path):
             switch = node.create_client(SetBool, "enable")
             assert switch.wait_for_service(timeout_sec=2.0)
             assert wait(switch.call_async(SetBool.Request(data=True))).success
-            exercise_teleop(ns, node, client)
+            for name in ("servo_joints", "servo_pose", "servo_twist", "vla/joint_targets"):
+                assert node.count_subscribers(ns + "/" + name) == 0
+            for op in ("servo_joints", "servo_pose", "servo_twist"):
+                with pytest.raises(RuntimeError, match="UNSUPPORTED_CAPABILITY"):
+                    client._rpc(op, {})
             action = ActionClient(node, Follow, "follow_joint_trajectory")
             assert action.wait_for_server(timeout_sec=2.0)
             goal = Follow.Goal()
@@ -125,62 +129,6 @@ def test_installed_controller(tmp_path):
         assert process.wait(timeout=8) == 0
 
 
-def exercise_teleop(ns, node, client):
-    from robot_application_toolkit.teleop_node import SpaceMouseTeleop
-    from rclpy.executors import SingleThreadedExecutor
-    from rclpy.parameter import Parameter
-    from sensor_msgs.msg import Joy
-
-    executor = SingleThreadedExecutor()
-    teleop = SpaceMouseTeleop(
-        namespace=ns,
-        parameter_overrides=[
-            Parameter("require_deadman", value=True),
-            Parameter("input_topic", value=ns + "/joy"),
-        ],
-    )
-    executor.add_node(teleop)
-    publisher = node.create_publisher(Joy, "joy", 1)
-
-    def spin(seconds):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            executor.spin_once(timeout_sec=0.005)
-
-    def send(held):
-        msg = Joy(axes=[0.0, 0.0, 0.0, 0.0, 0.0, 0.5], buttons=[int(held)])
-        msg.header.stamp = node.get_clock().now().to_msg()
-        publisher.publish(msg)
-        spin(0.03)
-
-    try:
-        spin(0.35)
-        before = client.query_state()["positions"]
-        send(False)
-        for _ in range(8):
-            send(True)
-        moving = client.query_state()
-        assert moving["mode"] == "servo_twist"
-        assert moving["positions"][3] > before[3] + 0.001
-        assert moving["positions"][:3] == pytest.approx(before[:3])
-        spin(0.55)
-        stopped = client.query_state()
-        assert stopped["mode"] == "idle"
-        for _ in range(5):
-            send(True)
-        assert client.query_state()["positions"] == stopped["positions"]
-        send(False)
-        send(True)
-        assert client.query_state()["mode"] == "servo_twist"
-        send(False)
-        spin(0.35)
-        assert client.query_state()["mode"] == "idle"
-    finally:
-        executor.shutdown()
-        teleop.destroy_node()
-        node.destroy_publisher(publisher)
-
-
 def exercise_web_transport(web, client, port):
     import asyncio
     import aiohttp
@@ -191,20 +139,13 @@ def exercise_web_transport(web, client, port):
             async with session.ws_connect(f"http://127.0.0.1:{port}/ws/state") as ws:
                 state = await ws.receive_json(timeout=1.0)
                 assert state["instance_id"] == client.info()["instance_id"]
-            async with session.ws_connect(
-                f"http://127.0.0.1:{port}/ws/control",
-            ) as ws:
-                await ws.send_json({"type": "joints", "positions": [1]})
-                assert not (await ws.receive_json(timeout=1))["accepted"]
-                await ws.send_json(
-                    {
-                        "type": "twist",
-                        "linear": [0.0, 0.0, 0.006],
-                        "angular": [0.0, 0.0, 0.0],
-                        "frame": "base_link",
-                    }
-                )
-                assert (await ws.receive_json(timeout=1))["streaming"]
+            base = f"http://127.0.0.1:{port}"
+            with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+                await session.ws_connect(base + "/ws/control")
+            assert error.value.status == 404
+            for kind in ("joints", "tcp", "twist"):
+                async with session.post(base + "/api/stream/" + kind, json={}) as response:
+                    assert response.status == 404
 
     try:
         web.enable()
@@ -227,9 +168,8 @@ def exercise_web_transport(web, client, port):
             [0.02, 0.8, 0.12, 0.0], abs=0.0001
         )
         asyncio.run(stream())
-        time.sleep(0.4)
         held = client.query_state()
-        assert not held["streaming"] and held["positions"][2] > 0.1201
+        assert not held["streaming"] and held["positions"][2] == pytest.approx(0.12)
         web.stop()
     finally:
         web.disable()

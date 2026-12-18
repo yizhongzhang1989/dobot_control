@@ -48,10 +48,18 @@ def robot_description(
     *,
     vertical=None,
     wide_motion=False,
+    point_motion=False,
+    native_jog=False,
     workspace=None,
 ):
     """Kinematic tree order differs from the manager's native J1, J2, J3, J4 order."""
     _validate(namespace, backend, host, allow_motion)
+    if type(native_jog) is not bool or (native_jog and not point_motion):
+        raise ValueError("native_jog requires explicit point_motion")
+    if point_motion and (
+        not wide_motion or backend != "hardware" or not allow_motion or vertical is not None
+    ):
+        raise ValueError("point_motion requires writable hardware with wide_motion")
     if workspace is not None:
         if not wide_motion or backend != "hardware" or not allow_motion or vertical is not None:
             raise ValueError("A surveyed workspace requires a dedicated wide-motion manager")
@@ -75,6 +83,8 @@ def robot_description(
                 allow_motion=allow_motion,
                 vertical=vertical,
                 wide_motion=wide_motion,
+                point_motion=point_motion,
+                native_jog=native_jog,
                 workspace=workspace,
             )
         ),
@@ -166,6 +176,8 @@ def manager_actions(
     session_env=None,
     vertical=None,
     wide_motion=False,
+    point_motion=False,
+    native_jog=False,
     workspace=None,
 ):
     """Launch a manager with feedback active and both motion controllers inactive."""
@@ -192,6 +204,8 @@ def manager_actions(
         _python_paths(python),
         vertical=vertical,
         wide_motion=wide_motion,
+        point_motion=point_motion,
+        native_jog=native_jog,
         workspace=workspace,
     )
     description = ParameterValue(xml, value_type=str)
@@ -255,6 +269,8 @@ def description(*, vertical=None, **defaults):
         host="192.168.1.6",
         allow_motion="false",
         wide_motion="false",
+        point_motion="false",
+        native_jog="false",
         workspace_file="",
         dashboard_port="0",
         python=_default_python(),
@@ -283,7 +299,11 @@ def description(*, vertical=None, **defaults):
             raise ValueError(
                 "Wide single-axis motion requires a dedicated writable hardware instance"
             )
+        if args["point_motion"] not in ("true", "false"):
+            raise ValueError("point_motion must be true or false")
         _validate(ns, backend, host, allow)
+        if args["native_jog"] not in ("true", "false"):
+            raise ValueError("native_jog must be true or false")
         workspace = None
         if args["workspace_file"]:
             workspace = json.loads(Path(args["workspace_file"]).read_text(encoding="utf8"))
@@ -306,6 +326,8 @@ def description(*, vertical=None, **defaults):
             session_env=session_env,
             vertical=vertical,
             wide_motion=wide,
+            point_motion=args["point_motion"] == "true",
+            native_jog=args["native_jog"] == "true",
             workspace=workspace,
         )
         cmd = [

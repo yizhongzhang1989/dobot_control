@@ -18,7 +18,11 @@ def serve(route):
             content_type="text/html",
             body=html.replace('<script type="module" src="/web_assets/app.js"></script>', ""),
         )
-    asset = WEB / ("assets/model/m1pro.urdf" if path == "/robot/model.urdf" else path[1:])
+    asset = WEB / (
+        "assets/model/m1pro.urdf"
+        if path == "/robot/model.urdf"
+        else path[1:].replace("robot/meshes/", "assets/model/meshes/")
+    )
     if not asset.is_file() or not asset.resolve().is_relative_to(WEB):
         return route.abort()
     return route.fulfill(path=asset)
@@ -43,6 +47,8 @@ def test_visual_playback_is_bounded_and_never_changes_measurements(webgl):
             assert report["disconnect"] and report["reset"] and report["hold"]
             assert report["preview"] and report["axes"] and report["viewChanged"]
             assert report["bufferReused"]
+            widths = report["stripeWidths"]
+            assert min(widths) >= 4 and max(widths) - min(widths) <= 2, widths
         finally:
             browser.close()
 
@@ -63,6 +69,14 @@ async () => {
   };
   const v = new Viewer(), chart = new Telemetry();
   await v.load();
+  const links = v.model.groups.map(group=>group.children.find(item=>item.isMesh));
+  if (links.map(m=>m.geometry.attributes.position.count/3).join()!=='25346,5524,10564,6718,446')
+    throw Error('Missing OEM mesh');
+  v.model.set([.25,-.7,.12,.1]);
+  const flange=v.model.wrist.getWorldPosition(v.camera.position.clone());
+  if (Math.abs(flange.x-.2*(Math.cos(.25)+Math.cos(-.45)))>1e-8 ||
+      Math.abs(flange.y-.2*(Math.sin(.25)+Math.sin(-.45)))>1e-8 || Math.abs(flange.z-.12)>1e-8)
+    throw Error('CAD offsets changed the flange');
   const emit = (t, z, extra = {}) => {
     const s = {
       backend:'hardware', instance_id:'rig', feedback_generation:1, frames:{revision:1},
@@ -115,6 +129,22 @@ async () => {
   result.reset=v.model.slide.position.z===.14 && v.trace.length===1 &&
       chart.samples.length===1 && !v.ghost.base.visible;
   emit(850,.15,{feedback_generation:2}); render(now+16);
+  // The front-view stripe used to taper into long blue triangles. Read the
+  // actual framebuffer in the same frame, before WebGL discards its contents.
+  v.view('front'); render(now+16);
+  const source = document.getElementById('arm');
+  const ctx = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+  ctx.canvas.width = source.width;
+  ctx.canvas.height = source.height;
+  ctx.drawImage(source, 0, 0);
+  result.stripeWidths = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7].map(f => {
+    const y = Math.round(f * source.height);
+    const row = ctx.getImageData(0, y, source.width / 2, 1).data;
+    let blue = 0;
+    for (let i = 0; i < row.length; i += 4)
+      if (row[i+2] > 100 && row[i+2] - row[i] > 65 && row[i+2] - row[i+1] > 30) blue++;
+    return blue;
+  });
   v.update(null); chart.update(null); render(now+16);
   result.disconnect=!v.model.base.visible && !v.marker.visible && !v.trace.length &&
       !chart.samples.length && !callbacks.length;

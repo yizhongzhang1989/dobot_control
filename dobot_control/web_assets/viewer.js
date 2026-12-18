@@ -1,4 +1,5 @@
 import * as T from 'three';
+import { loadMeshes, drawCad, shellMaterial } from './cad.js';
 import { OrbitControls } from './OrbitControls.js';
 import { measurementIdentity, measurementTime } from './telemetry.js';
 
@@ -6,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 const vec = (...args) => new T.Vector3(...args);
 const colors = ['#d94752', '#098868', '#1e67d5'];
 
-function parseUrdf(text) {
+async function parseUrdf(text) {
   const xml = new DOMParser().parseFromString(text, 'application/xml');
   if (xml.querySelector('parsererror') || !xml.querySelector('robot')) throw Error('URDF 格式错误');
   const joints = [...xml.querySelectorAll('robot > joint')];
@@ -27,11 +28,11 @@ function parseUrdf(text) {
       throw Error('URDF 关节与 M1 Pro 不匹配');
     }
   }
-  return [dimension('joint2'), dimension('joint4')];
+  return { links: [dimension('joint2'), dimension('joint4')], geometry: await loadMeshes(xml) };
 }
 
 // Articulated display shells follow the URDF pivots. They are not collision meshes.
-function robotModel(links, ghost = false) {
+function robotModel(links, geometry, ghost = false) {
   const [upper, lower] = links;
   const base = new T.Group();
   const slide = new T.Group(),
@@ -44,143 +45,18 @@ function robotModel(links, ghost = false) {
   elbow.add(wrist);
   elbow.position.x = upper;
   wrist.position.x = lower;
-  const preview = new T.MeshBasicMaterial({
-    color: 0xe28d22,
-    transparent: true,
-    opacity: 0.25,
-    depthWrite: false,
+  const groups = [base, slide, arm, elbow, wrist];
+  const previewMaterial = ghost
+    ? new T.MeshBasicMaterial({ color: 0xe28d22, transparent: true, opacity: .32, depthWrite: false })
+    : null;
+  groups.forEach((group, i) => {
+    if (ghost && i === 0) return;
+    const mesh = new T.Mesh(geometry[i], previewMaterial ?? shellMaterial(i));
+    mesh.castShadow = mesh.receiveShadow = !ghost;
+    group.add(mesh);
   });
-  const mat = (color, metalness = 0.14, roughness = 0.45) =>
-    ghost ? preview : new T.MeshStandardMaterial({ color, metalness, roughness });
-  const shell = mat(0xf8fafc),
-    edge = mat(0xb8c5d1),
-    dark = mat(0x1d2b3a);
-  const steel = mat(0xbccbd7, 0.55, 0.3),
-    blue = mat(0x2062bd),
-    seam = mat(0x8394a8);
-  function part(parent, geometry, material, x, y, z) {
-    const mesh = new T.Mesh(geometry, material);
-    mesh.position.set(x, y, z);
-    parent.add(mesh);
-    // Tiny screws and seams do not need a second draw in the shadow pass.
-    mesh.receiveShadow = !ghost;
-    mesh.castShadow = !ghost && (geometry.type === 'ExtrudeGeometry' || geometry.parameters.radiusTop >= 0.02);
-    return mesh;
-  }
-  function cylinder(parent, x, y, z, r, h, m) {
-    return part(parent, new T.CylinderGeometry(r, r, h, ghost ? 16 : 48).rotateX(Math.PI / 2), m, x, y, z);
-  }
-  function rounded(parent, x, y, z, w, d, h, r, m) {
-    const s = new T.Shape(),
-      a = w / 2,
-      b = d / 2,
-      k = Math.min(r, a, b) - 0.00005;
-    s.moveTo(-a + k, -b);
-    s.lineTo(a - k, -b);
-    s.absarc(a - k, -b + k, k, -Math.PI / 2, 0);
-    s.lineTo(a, b - k);
-    s.absarc(a - k, b - k, k, 0, Math.PI / 2);
-    s.lineTo(-a + k, b);
-    s.absarc(-a + k, b - k, k, Math.PI / 2, Math.PI);
-    s.lineTo(-a, -b + k);
-    s.absarc(-a + k, -b + k, k, Math.PI, Math.PI * 1.5);
-    const bevel = Math.min(0.0025, h * 0.2, d * 0.1);
-    const geo = new T.ExtrudeGeometry(s, {
-      depth: h - 2 * bevel,
-      curveSegments: ghost ? 3 : 10,
-      bevelSegments: ghost ? 1 : 3,
-      bevelThickness: bevel,
-      bevelSize: bevel,
-    });
-    return part(parent, geo, m, x, y, z - h / 2 + bevel);
-  }
-  if (!ghost) {
-    // Rear mast and fixed foot extend behind the J1 pivot.
-    rounded(base, -0.094, 0, 0.005, 0.18, 0.147, 0.016, 0.024, steel);
-    rounded(base, -0.094, 0, 0.028, 0.164, 0.138, 0.035, 0.03, dark);
-    rounded(base, -0.094, 0, 0.044, 0.158, 0.13, 0.006, 0.027, seam);
-    for (const x of [-0.165, -0.023])
-      for (const y of [-0.06, 0.06]) {
-        cylinder(base, x, y, 0.017, 0.006, 0.008, steel);
-        cylinder(base, x, y, 0.021, 0.003, 0.001, dark);
-      }
-    rounded(base, -0.105, 0, 0.268, 0.121, 0.109, 0.443, 0.046, shell);
-    rounded(base, -0.056, 0, 0.269, 0.029, 0.095, 0.427, 0.014, dark);
-    rounded(base, -0.04, 0, 0.262, 0.005, 0.064, 0.41, 0.002, seam);
-    rounded(base, -0.106, 0, 0.491, 0.123, 0.11, 0.017, 0.046, dark);
-    rounded(base, -0.106, 0, 0.503, 0.117, 0.104, 0.009, 0.044, edge);
-    rounded(base, -0.106, 0, 0.497, 0.124, 0.111, 0.002, 0.046, blue);
-    rounded(base, -0.107, -0.054, 0.239, 0.014, 0.004, 0.324, 0.002, blue);
-    const t = document.createElement('canvas');
-    t.width = 256;
-    t.height = 80;
-    const ctx = t.getContext('2d');
-    ctx.fillStyle = '#1f5fab';
-    ctx.fillRect(0, 0, 256, 80);
-    ctx.font = 'bold 49px sans-serif';
-    ctx.fillStyle = 'white';
-    ctx.fillText('M1 Pro', 28, 58);
-    const decal = new T.CanvasTexture(t);
-    decal.colorSpace = T.SRGBColorSpace;
-    const logo = part(
-      base,
-      new T.PlaneGeometry(0.058, 0.018),
-      new T.MeshBasicMaterial({ map: decal }),
-      -0.107,
-      -0.0565,
-      0.094,
-    );
-    logo.rotation.x = Math.PI / 2;
-    logo.rotation.y = Math.PI / 2;
-  }
-  rounded(slide, -0.018, 0, 0.157, 0.117, 0.085, 0.109, 0.04, shell);
-  cylinder(slide, 0, 0, 0.211, 0.044, 0.006, edge);
-  cylinder(slide, 0, 0, 0.217, 0.042, 0.008, shell);
-  cylinder(slide, 0, 0, 0.101, 0.043, 0.007, dark);
-  rounded(arm, upper / 2, 0, 0.084, upper + 0.083, 0.082, 0.041, 0.041, shell);
-  cylinder(arm, upper, 0, 0.115, 0.0415, 0.099, shell);
-  cylinder(arm, upper, 0, 0.165, 0.0413, 0.003, seam);
-  cylinder(arm, upper, 0, 0.169, 0.041, 0.005, shell);
-  cylinder(arm, upper, 0, 0.061, 0.039, 0.006, dark);
-  rounded(elbow, lower / 2, 0, 0.042, lower + 0.075, 0.074, 0.036, 0.037, shell);
-  cylinder(elbow, lower, 0, 0.071, 0.0374, 0.096, shell);
-  cylinder(elbow, lower, 0, 0.12, 0.037, 0.004, edge);
-  cylinder(elbow, lower, 0, 0.124, 0.036, 0.005, shell);
-  cylinder(elbow, lower, 0, 0.022, 0.027, 0.006, dark);
-  cylinder(wrist, 0, 0, 0.011, 0.014, 0.02, steel);
-  cylinder(wrist, 0, 0, 0.002, 0.018, 0.006, steel);
-  rounded(wrist, 0.014, 0, 0.012, 0.003, 0.004, 0.014, 0.001, blue);
-  if (!ghost) {
-    for (const [parent, x, y, z] of [
-      [arm, upper, -0.041, 0.144],
-      [elbow, lower, -0.037, 0.088],
-    ]) {
-      const badge = part(parent, new T.BoxGeometry(0.015, 0.002, 0.027), edge, x, y, z);
-      badge.castShadow = false;
-      part(parent, new T.BoxGeometry(0.008, 0.002, 0.009), dark, x, y - 0.002, z - 0.005);
-    }
-    for (const sign of [-1, 1]) {
-      for (const x of [0.055, upper - 0.056]) {
-        const bolt = cylinder(arm, x, sign * 0.043, 0.084, 0.003, 0.003, steel);
-        bolt.rotation.x = Math.PI / 2;
-      }
-      for (const x of [0.04, lower - 0.04]) {
-        const bolt = cylinder(elbow, x, sign * 0.039, 0.042, 0.003, 0.003, steel);
-        bolt.rotation.x = Math.PI / 2;
-      }
-    }
-    for (let j = 0; j < 4; j++)
-      cylinder(
-        wrist,
-        0.01 * Math.cos((j * Math.PI) / 2),
-        0.01 * Math.sin((j * Math.PI) / 2),
-        -0.001,
-        0.002,
-        0.002,
-        dark,
-      );
-  }
   return {
+    groups,
     base,
     slide,
     arm,
@@ -375,7 +251,7 @@ export class Viewer {
       new T.MeshStandardMaterial({ color: 0xdde7f2, roughness: 1 }),
     );
     plane.receiveShadow = true;
-    plane.position.z = -0.014;
+    plane.position.z = -0.0252;
     this.scene.add(plane);
     for (const [n, c] of [
       [100, 0xc8d7e4],
@@ -383,7 +259,7 @@ export class Viewer {
     ]) {
       const grid = new T.GridHelper(5, n, c, c);
       grid.rotation.x = Math.PI / 2;
-      grid.position.z = -0.013;
+      grid.position.z = -0.025;
       grid.material.transparent = true;
       grid.material.opacity = n === 100 ? 0.6 : 0.7;
       this.scene.add(grid);
@@ -422,9 +298,9 @@ export class Viewer {
   async load() {
     const response = await fetch('/robot/model.urdf', { cache: 'no-store' });
     if (!response.ok) throw Error('无法读取机械臂 URDF');
-    const links = parseUrdf(await response.text());
-    this.model = robotModel(links);
-    this.ghost = robotModel(links, true);
+    const {links, geometry} = await parseUrdf(await response.text());
+    this.model = robotModel(links, geometry);
+    this.ghost = robotModel(links, geometry, true);
     this.ghost.base.visible = false;
     this.scene.add(this.model.base, this.ghost.base);
     const shell = new T.Mesh(
@@ -452,9 +328,9 @@ export class Viewer {
     }
     for (const [key, label, group, offset] of [
       ['j1', 'J1', this.model.arm, [0, 0, 0.239]],
-      ['j2', 'J2', this.model.elbow, [0, 0, 0.192]],
-      ['j3', 'J3', this.model.slide, [-0.17, 0, 0.155]],
-      ['j4', 'J4', this.model.wrist, [0, 0, 0.15]],
+      ['j2', 'J2', this.model.elbow, [0, 0, 0.245]],
+      ['j3', 'J3', this.model.slide, [-0.135, 0, 0.225]],
+      ['j4', 'J4', this.model.wrist, [0, 0, 0.224]],
       ['tcp', 'TCP', this.marker, [0.01, 0, -0.03]],
     ]) {
       const badge = document.createElement('span');
@@ -464,7 +340,7 @@ export class Viewer {
       this.labels.push({ badge, group, offset });
     }
     $('scene').dataset.modelUrl = '/robot/model.urdf';
-    $('model-status').textContent = this.renderer ? '名义模型 · 实测插值' : '简化视图 · 实测插值';
+    $('model-status').textContent = this.renderer ? 'M1 Pro · 原厂 CAD' : 'M1 Pro · CAD 软件渲染';
     $('model-status').title = '动画仅在相邻实测反馈间插值，最多缓冲 90 ms。数值和轨迹来自原始测量。';
     this.update(this.state);
   }
@@ -503,8 +379,8 @@ export class Viewer {
     const dir = { iso: [0.62, -1.1, 0.52], front: [0, -1, 0.01], top: [0, -0.00001, 1], side: [1, 0, 0.02] }[
       name
     ];
-    this.controls.target.set(0.106, 0, 0.26);
-    const distance = (name === 'top' ? 1.14 : 1.09) * Math.max(1, 1.12 / this.camera.aspect);
+    this.controls.target.set(0.072, 0, 0.287);
+    const distance = (name === 'top' ? 1.26 : 1.42) * Math.max(1, 1.12 / this.camera.aspect);
     this.camera.position.copy(
       vec(...dir)
         .normalize()
@@ -534,7 +410,7 @@ export class Viewer {
     this.draw();
   }
 
-  rehearsalPath(samples, risk) {
+  rehearsalPath(samples) {
     // Two complete robots plus the path can saturate a software WebGL
     // renderer. Reduce only the rehearsal draw buffer, not sampling rates.
     if (this.renderer && !this.rehearsal.visible) {
@@ -544,25 +420,18 @@ export class Viewer {
     this.route = samples.map(([a,b,z]) => vec(
       .2 * (Math.cos(a) + Math.cos(a+b)), .2 * (Math.sin(a) + Math.sin(a+b)), z,
     ));
-    this.rehearsal.material.color.set(risk ? '#cf4242' : '#d38211');
     points(this.rehearsal, this.route);
     this.rehearsal.visible = true;
   }
 
-  rehearse(q, risk = false) {
+  rehearse(q) {
     if (!q && this.rehearsal.visible) {
       this.rehearsal.visible = false;
       if (this.renderer) this.renderer.setPixelRatio(this.originalRatio);
     }
     this.preview(q);
     if (!this.ghost) return;
-    if (this.ghostRisk !== risk) {
-      this.ghostRisk = risk;
-      this.ghost.base.traverse(part => {
-        if (part.material) part.material.color.set(risk ? '#ce3838' : '#e28d22');
-      });
-    }
-    if (q) $('target-note').textContent = risk ? '预演 · 本段有干涉风险' : '预演 · 虚拟姿态';
+    if (q) $('target-note').textContent = '预演 · 虚拟姿态';
     else $('target-note').textContent = '虚线为目标预览';
   }
 
@@ -691,6 +560,7 @@ export class Viewer {
         points(this.aim, [this.model.wrist.getWorldPosition(vec()), endpoint]);
       }
       this.camera.updateMatrixWorld();
+      this.onProject?.();
       if (this.renderer) this.renderer.render(this.scene, this.camera);
       else this.drawSoftware();
       const boxes = [];
@@ -759,24 +629,17 @@ export class Viewer {
       });
       ctx.stroke();
     };
+    if (this.model?.base.visible) drawCad(ctx, this.model, this.camera);
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-over';
     for (let i = -10; i <= 10; i++) {
       stroke([vec(i / 20, -0.5, 0), vec(i / 20, 0.5, 0)], '#c8d7e5', 1);
       stroke([vec(-0.5, i / 20, 0), vec(0.5, i / 20, 0)], '#c8d7e5', 1);
     }
+    ctx.restore();
     if (!this.model?.base.visible) return;
-    const scale = this.height / this.controls.getDistance();
     const at = (group, z) => group.localToWorld(vec(0, 0, z));
-    const { slide, arm, elbow, wrist } = this.model;
-    stroke([vec(-0.1, 0, 0.02), vec(-0.1, 0, 0.45)], '#506b88', scale * 0.135);
-    stroke([vec(-0.1, 0, 0.02), vec(-0.1, 0, 0.45)], '#f8fbff', scale * 0.115);
-    for (const path of [
-      [slide.localToWorld(vec(-0.1, 0, 0.16)), at(arm, 0.16), at(arm, 0.085), at(elbow, 0.085)],
-      [at(elbow, 0.13), at(elbow, 0.042), at(wrist, 0.042), at(wrist, 0.1)],
-    ]) {
-      stroke(path, '#6c89a5', scale * 0.09);
-      stroke(path, '#fafcff', scale * 0.077);
-    }
-    stroke([at(wrist, 0.04), at(wrist, 0)], '#375a7a', scale * 0.027);
+    const { wrist } = this.model;
     if (this.trail.visible) stroke(this.trace.slice(0, this.trail.geometry.drawRange.count), '#008878', 2);
     if (this.rehearsal.visible) {
       stroke(this.route, '#' + this.rehearsal.material.color.getHexString(), 2);

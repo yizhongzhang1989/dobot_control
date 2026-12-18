@@ -21,9 +21,6 @@ const statusText = {
   drag: '拖动中',
   jog: '点动中',
   paused: '已暂停',
-  servo_pose: '位姿流',
-  servo_twist: '速度流',
-  servo_joints: '关节流',
 };
 const events = [];
 function report(message, kind = 'info') {
@@ -48,6 +45,7 @@ const ui = {
   tab: 'control',
   busy: false,
   stopping: false,
+  disabling: false,
   session: new Session(),
   trace,
   report,
@@ -80,7 +78,7 @@ const ui = {
     );
   },
   get authorized() {
-    return this.writable && !this.stopping;
+    return this.writable && !this.stopping && !this.disabling;
   },
   get stoppable() {
     return this.has('stop') && this.info?.dashboard_writable === true;
@@ -101,9 +99,9 @@ const ui = {
       !s.recovery_required
     );
   },
-  async run(operation) {
-    if (this.busy || this.stopping) return;
-    lastPageMotion = null;
+  async run(operation, { preserveMotion = false } = {}) {
+    if (this.busy || this.stopping || this.disabling) return;
+    if (!preserveMotion) lastPageMotion = null;
     this.busy = true;
     try {
       await operation();
@@ -176,6 +174,10 @@ const ui = {
       }
       if (!['running', 'queued'].includes(result.status)) {
         if (!trace.finish(entry, result, via)) trace.unknown(entry, '未识别的运动状态');
+        if (result.status === 'cancelled' && result.error === 'explicit stop') {
+          if (!this.stopping && entry === lastPageMotion) report('动作已取消 · 已收到停止回执');
+          return;
+        }
         throw Error(result.error || result.status || '未知运动状态');
       }
     }
@@ -186,12 +188,17 @@ const ui = {
 
 // A brief disconnect can outlive the task. Never infer success from the
 // current position or from another page's newer task.
-function showRecoveredArrival(s) {
+function showRecoveredResult(s) {
   const entry = lastPageMotion;
   if (!entry?.id || !s?.connected || ui.stopping || s.motion || s.streaming ||
-      s.stop_unconfirmed || s.recovery_required || s.errors?.length || !s.command_ready ||
-      s.instance_id !== entry.instance_id || s.last_motion?.id !== entry.id ||
-      s.last_motion.status !== 'succeeded') return false;
+      s.stop_unconfirmed || s.recovery_required || s.errors?.length ||
+      s.instance_id !== entry.instance_id || s.last_motion?.id !== entry.id) return false;
+  if (s.stop_latched && !s.command_ready && s.last_motion.status === 'cancelled' &&
+      s.last_motion.error === 'explicit stop') {
+    report('动作已取消 · 反馈已恢复');
+    return true;
+  }
+  if (!s.command_ready || s.last_motion.status !== 'succeeded') return false;
   report('已到位 · 反馈已恢复', 'success');
   return true;
 }
@@ -207,8 +214,8 @@ async function observeInterrupted(entry) {
       if (ui.info?.instance_id !== entry.instance_id || task?.id !== entry.id) break;
       if (trace.finish(entry, task, 'readback')) {
         inspector.renderTrace();
-        if (entry === lastPageMotion && task.status === 'succeeded' && ui.feedbackAge < 0.2)
-          showRecoveredArrival(ui.state);
+        if (entry === lastPageMotion && ui.feedbackAge < 0.2)
+          showRecoveredResult(ui.state);
         return;
       }
       if (!['running', 'queued'].includes(task.status)) break;
@@ -304,21 +311,30 @@ $('enable').onclick = () =>
     }
     report(hardware ? '真机已使能' : '仿真已使能', 'success');
   });
-$('disable').onclick = () =>
-  ui.run(async () => {
-    if (!ui.writable) throw Error('当前连接不可写');
-    if (ui.info?.backend === 'hardware') {
-      report('正在失能，等待驱动确认');
-      await ui.session.hardwarePower(false, () =>
-        feedback((s) => !s.enabled && !s.command_ready && !s.motion && !s.errors?.length, performance.now()));
-    } else {
-      await ui.session.post('disable');
-      await feedback((s) => !s.enabled && !s.command_ready);
-    }
-    if (ui.state?.last_disable?.outside_arrival_tolerance)
+$('disable').onclick = async () => {
+  if (ui.disabling || ui.stopping || !ui.state?.enabled ||
+      !ui.has('disable') || !ui.info?.dashboard_writable) return;
+  // Power-off must remain accessible while a point or a jog is in progress.
+  ui.disabling = true;
+  lastPageMotion = null;
+  motion.endJog();
+  refresh();
+  try {
+    report('正在失能，等待驱动确认');
+    await ui.session.hardwarePower(false, () =>
+      feedback(s => !s.enabled && !s.command_ready && !s.motion, performance.now()));
+    if (ui.state?.errors?.length || ui.state?.recovery_required || ui.state?.stop_unconfirmed)
+      report('已确认驱动失能 · 仍需处理报警或核实停止');
+    else if (ui.state?.last_disable?.outside_arrival_tolerance)
       report('已失能 · 失能后位置有变化，请在诊断页核对新起点');
     else report('已失能', 'success');
-  });
+  } catch (error) {
+    report(failure(error), 'error');
+  } finally {
+    ui.disabling = false;
+    refresh();
+  }
+};
 async function stop() {
   if (ui.stopping || !ui.stoppable) return;
   lastPageMotion = null;
@@ -388,7 +404,7 @@ function refresh() {
   const s = ui.state,
     hardware = ui.info?.backend === 'hardware';
   const writable = ui.writable;
-  const idle = writable && !ui.busy && !ui.stopping && !s?.motion && !s?.streaming;
+  const idle = writable && !ui.busy && !ui.stopping && !ui.disabling && !s?.motion && !s?.streaming;
   $('source').className = 'pill ' + (hardware ? 'hardware' : 'sim');
   $('source').textContent = ui.info ? (hardware ?
     (ui.info.dashboard_writable ? '真机 · HARDWARE' : '真机 · 只读') : '仿真 · SIM') : '连接中';
@@ -397,12 +413,14 @@ function refresh() {
   $('ratio-brief').hidden = !hardware;
   $('ratio-brief').textContent = Number.isFinite(s?.speed_scaling) ? '倍率 ' + s.speed_scaling + '%' : '倍率 —';
   const faulted = !!(s?.errors?.length || s?.stop_unconfirmed || s?.recovery_required);
+  const stopped = s?.stop_latched && s.enabled && !faulted && !s.motion && !s.streaming &&
+    !s.ros2_control?.armed && !s.ros2_control?.claimed && !s.ros2_control?.stopping;
   $('alarm-brief').textContent = !s ? '诊断日志' : faulted ? '故障 · 查看日志' : '运行日志';
   $('alarm-brief').classList.toggle('faulted', faulted);
   $('light').className = 'light ' + (s ? 'online' : 'offline');
   $('connection').textContent = s ? '已连接' : '反馈中断';
   $('age').textContent = s ? Math.round(ui.feedbackAge * 1000) + ' ms' : '—';
-  $('enable').hidden = !!s?.command_ready || !!s?.motion || !!s?.streaming;
+  $('enable').hidden = !!(s?.enabled && s?.robot_mode === 9) || !!s?.command_ready || !!s?.motion || !!s?.streaming;
   $('enable').querySelector('span').textContent = s?.enabled
     ? '重新使能'
     : hardware
@@ -419,9 +437,10 @@ function refresh() {
       s.recovery_required || s.stop_unconfirmed || s.ros2_control?.armed || s.ros2_control?.claimed;
   }
   $('enable').disabled = !idle || !ui.has('enable') || !!s?.errors?.length ||
-    !!s?.recovery_required || !!outside || !!s?.outside_workcell;
+    !!s?.recovery_required || !!s?.stop_unconfirmed || !!outside || !!s?.outside_workcell ||
+    !!s?.outside_command_limits?.length || !!s?.enable_issue;
   $('disable').hidden = !s?.enabled;
-  $('disable').disabled = !writable || ui.busy || ui.stopping || !ui.has('disable');
+  $('disable').disabled = !ui.info?.dashboard_writable || ui.disabling || ui.stopping || !ui.has('disable');
   $('stop').disabled = !ui.stoppable || ui.stopping;
   $('mode').textContent = !s
     ? '离线'
@@ -429,12 +448,14 @@ function refresh() {
       ? s.enabled
         ? '故障 · 仍使能'
         : '故障 · 未使能'
-      : statusText[s.mode] || s.mode;
+      : stopped ? '已停止 · 仍使能' : statusText[s.mode] || s.mode;
   $('mode').className = 'pill ' + (!s || s.errors?.length ? 'bad' : s.enabled ? 'ok' : '');
   $('command-state').textContent = !s ? '等待状态'
+    : s.motion?.kind === 'point' ? '定位中 · ' + s.motion.interpolation
     : ui.outsideControl && ui.info?.dashboard_writable ? '等待驱动就绪'
     : !writable ? '只读'
     : s.motion || s.streaming ? '运动中'
+    : stopped && !outside && !s.outside_workcell ? '已停止 · 请重新使能'
     : s.command_ready ? '可发送运动指令' : '运动未就绪';
   $('engine').textContent = ui.info?.control_framework || '—';
   $('engine').title = ui.info?.namespace || '';
@@ -444,23 +465,32 @@ function refresh() {
   } else if (s) {
     if (s.stop_unconfirmed) issues.push('停止未确认' + (s.enabled ? '，驱动仍使能' : ''));
     if (!s.stop_unconfirmed && !s.recovery_required) {
-      if (s.outside_workcell) issues.push('当前姿态超出本站调试工作区，请核对现场范围。');
+      if (s.enable_issue) issues.push(s.enable_issue);
+      else if (s.outside_workcell && !s.outside_command_limits?.length)
+        issues.push('当前姿态超出上层指定的工作区，请核对现场范围。');
       else if (outside) issues.push(candidate ? '上次运动中止，请先核对停点。' :
         '上次会话的点动起点已失效，尚无可核对的停点。这不是机器人定位误差。');
       else if (ui.outsideControl && ui.info?.dashboard_writable)
         issues.push('驱动已使能，等待空闲和稳定反馈。');
-      else if (s.stop_latched && s.enabled) issues.push('已停止，请明确重新使能后再移动。');
     }
-    if (s.errors?.length) {
-      const detail = driverFailure(s)?.error;
+    if (s.robot_mode === 9 || s.controller_alarm) {
+      issues.push(s.controller_alarm?.message || '控制器报警 · 正在读取报警码');
+      issues.push(s.enabled ? '驱动仍使能，可请求失能。若控制器拒绝，请现场使用原厂软件处理。' :
+        '驱动未使能，请排除报警后再操作。');
+    } else if (s.errors?.length) {
+      const driver = driverFailure(s);
+      const detail = driver?.error;
       const frozen = s.recovery_required && frozenAtFault(s.last_fault);
       if (frozen) {
         const phase = !s.last_fault.motion_id && s.last_fault.feedback.robot_mode === 5
           ? '空闲时' : '故障时';
         issues.push(phase + '设备时间戳已连续 ' + fixed(frozen.freeze_ms, 0) + ' ms 未更新');
+      } else if (driver?.jog_axis) {
+        issues.push(driver.jog_axis + ' 点动中止：' + faultSummary(detail));
+        if (driver.stop_confirmed) issues.push('原点动已停稳，控制服务需要恢复');
       } else issues.push(faultSummary(detail || s.last_fault?.reason || s.errors[0]));
     }
-    if (s.stop_unconfirmed || s.recovery_required) {
+    if ((s.stop_unconfirmed || s.recovery_required) && s.robot_mode !== 9 && !s.controller_alarm) {
       issues.push(
         ui.stoppable
           ? '先在现场确认静止并排除故障，再点「停止」恢复。' +
@@ -469,7 +499,8 @@ function refresh() {
       );
     }
   }
-  if (s?.outside_command_limits?.length) issues.push(s.outside_command_limits.join(', ') + ' 超出指令范围');
+  if (s?.outside_command_limits?.length && s.robot_mode !== 9 && !s.motion)
+    issues.push(s.outside_command_limits.join(', ') + ' 超出指令范围');
   $('warning').hidden = !issues.length;
   const warning = [...new Set(issues)].join(' · ');
   if ($('warning').textContent !== warning) $('warning').textContent = warning;
@@ -576,7 +607,7 @@ async function acceptState(s, transport) {
     report('已连接 ' + ui.info.model + ' · ' + (ui.info.namespace || ui.info.backend));
     inspector.initialize();
     calibration.initialize();
-  } else if (reconnected && !ui.session.modeChange && !ui.stopping && !showRecoveredArrival(s) && !ui.busy) {
+  } else if (reconnected && !ui.session.modeChange && !ui.stopping && !showRecoveredResult(s) && !ui.busy) {
     if (s.stop_unconfirmed || s.recovery_required || s.errors?.length)
       report('反馈已恢复，控制器仍有故障，请核对停止状态', 'error');
     else if (interrupted || s.motion || s.streaming)

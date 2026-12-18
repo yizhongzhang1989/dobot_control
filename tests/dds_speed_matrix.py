@@ -96,7 +96,7 @@ def test_speed_selection_to_wire_and_back(wide_dashboard, channel):
             result = robot.wait_result(motion_id, timeout=4)
             assert result["status"] == "succeeded", (slot, result)
             task = result["motion"]
-            assert task["controller"] == "forward_position_controller"
+            assert task["controller"] == "joint_trajectory_controller"
             assert task["firmware_status"] == "succeeded"
             assert (task["axis"], task["speed_j"], task["acc_j"]) == (axis, speed, acc)
             if page:

@@ -5,6 +5,10 @@ ROS 2 Humble / Ubuntu 22.04 / Python 3.10。四轴 SCARA 的控制、仿真和�
 `robot_python_hardware/System` 执行。独立 Dashboard 是 ROS 客户端。导入、启动、打开网页、
 选择工具和记录标定点都不会自动使能、回零或运动。
 
+真机 Dashboard 的关节定位、精调单步和单轴大行程通过原生
+`joint_trajectory_controller`（JTC）提交单个终点。可逐次设置关节加速度 AccJ（1–100%）。
+固件完成单段插补，应用核对回执与实际停稳。接口约定见[关节单点 Action](docs/ros2-control.md#真机关节单点-action)。
+
 真机 30004 反馈接收、二进制解码、时序检测及逐帧测速使用 C++17 原生扩展。
 接收线程不需要 Python GIL。控制管理器继续使用 ros2_control，控制事务与固件命令
 编排仍在 Python。真机反馈持续收到完全相同的帧时，连续冻结超过 500 ms 才报错；
@@ -46,18 +50,38 @@ ros2 launch dobot_control dashboard.launch.py namespace:=/dobot dashboard_port:=
 `python3 -m dobot_control --port 8096` 也启动上述仿真 ROS 图，不再提供独立的非 ROS 控制循环。
 关掉单独启动的网页不会退出机器人控制服务；结束整个 launch 将关闭该 launch 管理的进程。
 
+## 原厂模型与快速定位
+
+三维视图使用越疆发布的五个 SolidWorks 导出网格。[模型来源、坐标及限制](docs/model.md)。
+在独立可写真机启动命令中同时指定 `wide_motion:=true point_motion:=true`，开放
+「关节 → 目标定位」和「TCP 移动」。输入目标、选择速度并核对后执行。
+每次执行只提交一个目标：TCP 使用原生 MovL，关节定位使用 JointMovJ 四轴联动。
+不能直达时预检拒绝，不自动抬升或绕行。自碰撞检查、避障、中间目标及执行顺序由上层负责。
+见[点到点操作与限制](docs/point-motion.md)。
+
+独立调试实例还可显式开启[原生单轴按住点动](docs/commissioning.md#原生单轴按住点动)。
+该功能默认关闭。启用后，长按单轴方向按钮使用原生 MoveJog，松手制动。
+
+Dashboard 只通过 ROS 访问控制服务。浏览器与工位客户端共享后端的目标校验、运动学、
+控制器切换、停止和反馈；网页进程不连接机器人 TCP/IP 端口。
+
+关节目标用全行程滑块或数字框编辑；TCP 用 XYZ/R 滑块、数字框或三维手柄编辑。
+拖动和输入只改变预览，核对目标并点击执行后才移动。滑块标尺为完整模型行程，
+点位控制默认使用机器人模型限位，不预设工位高度或额外关节范围。上层负责确定现场可行路径，
+可用 `workspace_file` 显式约束工作区。见[详细操作](docs/point-motion.md#拖动控制)。
+
 ## 功能和接口
 
 | 入口 | 用途 |
 | --- | --- |
 | [运动控制](docs/commissioning.md) | 关节点动、单轴大行程、分区工作区和方向倍率；滑块只预览，执行按钮才提交 |
-| [路径预演](docs/path-preview.md) | 按法兰位姿选取关节解，检查最多 32 个点的名义自碰撞包络，播放或拖动虚拟姿态 |
+| [路径预演](docs/path-preview.md) | 按法兰位姿选取关节解，预演最多 32 个目标点，播放或拖动虚拟姿态 |
 | [工具与标定](docs/calibration.md) | 命名 TCP、参考系、固定针尖对针、独立验证及显式应用；不改写固件坐标 |
 | [诊断和测速](docs/performance-metrics.md) | 状态、动作记录、反馈趋势、原始帧测速及离线报告 |
 | [ROS 2 服务](docs/ros2-control.md) | 标准控制器、仿真轨迹、参数、读写权限、停止恢复与[原动作回查](docs/ros2-control.md#不中断记录程序的结果查询) |
 
 关节顺序为 J1/J2/J3/J4，单位 rad、rad、**m**、rad。TCP 用米和 xyzw 四元数。
-仿真支持 MoveJ、MoveL、MoveC、定时路点和实时输入。真机只接受经校验的离散关节目标。
+仿真支持 MoveJ、MoveL、MoveC 和定时路点。仿真和真机均不接受外部伺服参考流。
 [模型与协议依据](docs/research.md)列出适用范围。读取状态的示例：
 
 ```python
@@ -85,7 +109,7 @@ DobotStudio Pro → 设置 → 远程控制 → TCP/IP 二次开发 → 应用�
 
 确实需要真机动作时，请按[调试流程](docs/commissioning.md)独立启动显式可写实例。
 可写控制器与网页分别需要 `allow_motion:=true`，组合 launch 会将此参数传给两者。
-运动前核对工作区，未使能时须显式使能。调试受单步与累计行程限制。
+运动前核对工作区，未使能时须显式使能。精调和单轴大行程仍按各自的单次步长执行。
 不能把 125 Hz 调度周期解释为 TCP/IP 固件可接收 125 条运动指令每秒。
 
 独立调试可另行开启[单轴大行程](docs/commissioning.md#单轴大行程)，默认关闭。

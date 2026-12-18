@@ -57,7 +57,8 @@ class Receiver {
                     if (meter_) {
                         if (advanced)
                             meter_->observe(frame.stamp, frame.positions, frame.velocities,
-                                            frame.speed, frame.acceleration);
+                                            meter_->linear ? frame.linear_speed : frame.speed,
+                                            meter_->linear ? frame.linear_acceleration : frame.acceleration);
                         else
                             ++repeated_;
                     }

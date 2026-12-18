@@ -206,7 +206,7 @@ export function setupInspector(ui) {
         motion_traces: ui.trace.records,
         sampled_speeds: ui.telemetry.speeds(),
       });
-    });
+    }, { preserveMotion: true });
   $('diag-read').onclick = () => readDiagnostics().catch(fallback);
   function renderDiagnostics() {
     if (performance.now() - renderTime < 280) return;
@@ -230,6 +230,7 @@ export function setupInspector(ui) {
       ['指令门', s ? (s.command_ready ? '已开放' : '关闭') : null],
       ['当前运动', s?.motion ? s.motion.kind + ' · ' + fixed((s.motion.progress || 0) * 100, 0) + '%' : '无'],
       ['恢复要求', s?.stop_unconfirmed ? '停止未确认' : s?.recovery_required ? '需显式停止' : '无'],
+      ['控制器报警', s?.controller_alarm?.message || (s?.robot_mode === 9 ? '等待报警码' : '无')],
     ];
     const reading = (v, unit, places = 1) => (Number.isFinite(v) ? fixed(v, places) + ' ' + unit : null);
     if (info?.backend === 'hardware')
@@ -307,7 +308,8 @@ export function setupInspector(ui) {
         elem('h3', '上次动作 · 30004 原始反馈'),
         details([
           ['动作编号', action.id.slice(0, 12)],
-          ['指令速度 / 加速度', measured.speed_j + '% / ' + measured.acc_j + '%'],
+          [measured.speed_l == null ? '关节速度 / 加速度' : '直线速度 / 加速度',
+            (measured.speed_l ?? measured.speed_j) + '% / ' + (measured.acc_l ?? measured.acc_j) + '%'],
           ['本段指令倍率回读', measured.override_seen ? '已观察到' : '未捕获'],
           ['有效帧 / 重复帧', measured.samples + ' / ' + measured.repeated],
           ['最大采样间隔', measured.max_gap_ms + ' ms'],

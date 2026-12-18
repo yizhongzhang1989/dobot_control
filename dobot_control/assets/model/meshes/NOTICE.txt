@@ -1,0 +1,4 @@
+M1 Pro visual meshes, Copyright (c) 2022 Dobot, MIT (see LICENSE-Dobot.txt).
+Source: https://github.com/Dobot-Arm/M1Pro-ROS/tree/561c9ceb55d7d94de9df6d684a05172330155354/m1pro_description/meshes
+The five binary STL files are unchanged. The local URDF uses the controller's
+axis order and base frame; visual offsets are documented in docs/model.md.

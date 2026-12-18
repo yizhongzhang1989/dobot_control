@@ -23,11 +23,22 @@ def paired_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def wide_dashboard(tmp_path, paired_env):
+def wide_dashboard(tmp_path, paired_env, request):
     """Real DDS and HTTP, 127.0.0.1-only simulator. No physical command endpoints."""
     from robot_application_toolkit.client import RobotClient
 
-    with firmware() as device, manager(tmp_path, "hardware", True, app=True, wide=True) as robot:
+    with (
+        firmware() as device,
+        manager(
+            tmp_path,
+            "hardware",
+            True,
+            app=True,
+            wide=True,
+            point=bool(getattr(request, "param", False)),
+            jog=getattr(request, "param", None) == "jog",
+        ) as robot,
+    ):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

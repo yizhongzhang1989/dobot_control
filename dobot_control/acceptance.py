@@ -57,7 +57,7 @@ def _segment(run, action):
     axis, speed = task["axis"], task["speed_j"]
     if (
         task["kind"] != "wide_joint"
-        or task["controller"] != "forward_position_controller"
+        or task["controller"] not in ("joint_trajectory_controller", "forward_position_controller")
         or task["status"] != "succeeded"
         or task["firmware_status"] != "succeeded"
         or type(axis) is not int

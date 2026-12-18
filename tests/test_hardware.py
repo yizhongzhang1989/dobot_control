@@ -96,6 +96,86 @@ def submit(c, goal, *, wait_ack=True):
     return ticket
 
 
+def test_wrist_edge_uses_actual_arrival_error_and_quiet_window(device):
+    device.q = m.si([2.205, -4.121, 245, -359])
+    goal = m.si([2.205, -4.121, 245, -360])
+    with closing(backend()) as c:
+        enable(c)
+        submit(c, goal)
+        device.target_override = goal
+        device.q = m.si([2.205, -4.121, 245, -360.10])
+        device.mode = 5
+        wait(lambda: c.read()["positions"][3] < goal[3] - m.TOL[3])
+        time.sleep(0.15)
+        assert c.read()["firmware_motion"]["status"] == "running"
+        device.q = m.si([2.205, -4.121, 245, -360.002747])
+        wait(lambda: m.near(c.read()["positions"], goal))
+        assert c.read()["firmware_motion"]["status"] == "running"
+        wait(lambda: c.read()["firmware_motion"]["status"] == "succeeded")
+        assert c.read()["positions"] == pytest.approx(device.q)
+        assert c.read()["command_ready"]
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
+        c.stop()
+
+
+def test_retired_position_tickets_cannot_arm_motion(device):
+    with closing(
+        Backend(
+            dict(
+                backend="hardware",
+                allow_motion=True,
+                host="127.0.0.1",
+                wide_motion=True,
+                point_motion=True,
+                native_jog=True,
+            )
+        )
+    ) as c:
+        enable(c)
+        for op in (701, 702, 703, 704, 705, 706, 707, 712, 713, 714, 715, 716):
+            with pytest.raises(RuntimeError, match="invalid or expired hardware authorization"):
+                authorize(c, op, device.q.copy())
+        assert not any(cmd.startswith(("JointMovJ(", "MoveJog(", "MovL(")) for _, cmd in device.log)
+
+
+@pytest.mark.parametrize("axis", range(4))
+@pytest.mark.parametrize("side", (0, 1))
+def test_release_offset_is_scoped_to_the_observed_edge(device, axis, side):
+    edge = m.si([0, 45, 100, 0])
+    edge[axis] = m.BOUNDS[axis][side]
+    sign = 1 if side else -1
+    raw = edge.copy()
+    raw[axis] += sign * m.POWER_SHIFT[axis] * 0.8
+    device.q = raw.copy()
+    with closing(backend()) as c:
+        enable(c)
+        state = c.read()
+        assert state["positions"] == pytest.approx(raw)
+        assert state["native_target_positions"] == pytest.approx(raw)
+        assert state["control_positions"] == pytest.approx(edge)
+        assert state["command_ready"] and not any(p == 30003 for p, _ in device.log)
+        with pytest.raises(ValueError, match="command envelope"):
+            authorize(c, admission.MOVE, raw)
+        device.q = edge.copy()
+        device.q[axis] -= sign * m.HOLD_NOISE[axis]
+        wait(lambda: c.device.power_hold is None)
+        device.q = raw.copy()
+        wait(lambda: c.read()["errors"])
+        assert not c.read()["command_ready"]
+        device.q = edge.copy()
+        c.stop()
+
+
+def test_enable_accepts_measured_release_shift_but_not_arbitrary_reposition(device):
+    device.q = m.si([2, 50, 4.989624, 28.112])
+    device.enable_shift = m.si([0, 0, 0.010376, -0.0998])
+    with closing(backend()) as c:
+        enable(c)
+        assert c.read()["command_ready"] and not c.device.power_hold
+        assert not any(p == 30003 for p, _ in device.log)
+        assert c.anchor == pytest.approx(m.si([2, 50, 5, 28.0122]))
+
+
 def test_disable_records_release_shift_without_commanding_a_return(device):
     with closing(backend()) as c:
         enable(c)
@@ -787,26 +867,17 @@ def test_vertical_stroke_rejects_payload_change_and_outside_axes():
             stroke.check(dict(s, **change))
 
 
-def test_wide_fine_path_cannot_cross_clearance_or_use_feedback_margin(device):
-    from dobot_control import wide
-
+def test_fine_path_can_cross_previous_height_without_exceeding_step(device):
     device.q[2] = 0.134
     with closing(
         Backend(dict(backend="hardware", allow_motion=True, wide_motion=True, host="127.0.0.1"))
     ) as c:
         enable(c)
         start = c.read()["positions"]
-        goal = [start[0] + 0.03498, start[1], 0.136, start[3]]
-        assert wide.inside(start, goal, margin=(0.0,) * 4)
-        assert m.near(start, goal, STEP)
         with pytest.raises(RuntimeError, match="envelope"):
-            authorize(c, admission.MOVE, goal)
-        goal[2] = 0.134
-        assert wide.inside(start, goal)  # observation corridor only
-        with pytest.raises(RuntimeError, match="envelope"):
-            authorize(c, admission.MOVE, goal)
+            authorize(c, admission.MOVE, [start[0] + STEP[0] + 0.0001, start[1], 0.136, start[3]])
         assert not any(cmd.startswith("JointMovJ") for _, cmd in device.log)
-        authorize(c, admission.MOVE, [start[0], start[1], 0.136, start[3]])
+        authorize(c, admission.MOVE, [start[0] + 0.03498, start[1], 0.136, start[3]])
 
 
 def test_cancelled_generation_cannot_be_reused_for_fresh_challenge(device):
@@ -845,7 +916,7 @@ def test_jog_at_two_degree_boundary_then_lift_with_encoder_noise(device, monkeyp
             jog(i, 1)
         hold = c.anchor.copy()
         assert wide.path_allowed(origin, hold, hold)
-        assert not wide.path_allowed(origin, hold, [hold[0], hold[1] + 0.00001, *hold[2:]], hold)
+        assert wide.path_allowed(origin, hold, [hold[0], hold[1] + 0.00001, *hold[2:]], hold)
         original = c.device.prepare
 
         def noisy(*args):
@@ -863,7 +934,7 @@ def test_jog_at_two_degree_boundary_then_lift_with_encoder_noise(device, monkeyp
         assert not c.read()["recovery_required"]
 
 
-def test_external_reposition_reports_no_draft_without_moving_the_anchor():
+def test_external_reposition_uses_current_range_without_moving_the_anchor():
     from dobot_control import wide
 
     anchor = m.si([-43, 82, 96, 170])
@@ -871,15 +942,19 @@ def test_external_reposition_reports_no_draft_without_moving_the_anchor():
     s = protocol.decode(packet(measured))
     ranges = wide.describe(anchor, s)
     assert ranges["anchor"] == anchor
-    for i, axis in enumerate(ranges["axes"]):
+    assert all(axis["available"] for axis in ranges["axes"])
+    assert ranges["axes"][3]["upper"] == pytest.approx(measured[3] + wide.TRAVEL[3])
+    wide.WideMove.validate(3, m.si([-40, 95, 88, -24]), anchor, s)
+
+    # An explicit upper-layer cell still applies after a manual reposition.
+    area = wide.Workspace(
+        "station", (tuple(zip(m.si([-50, 60, 80, 100]), m.si([0, 100, 150, 220]))),)
+    )
+    for i, axis in enumerate(wide.describe(anchor, s, workspace=area)["axes"]):
         assert not axis["available"] and "工作区" in axis["reason"]
         assert axis["lower"] == axis["upper"] == s["positions"][i]
-        assert axis["fine_lower"] == axis["fine_upper"] == s["positions"][i]
     with pytest.raises(ValueError, match="工作区"):
-        wide.WideMove.validate(3, m.si([-40, 95, 88, -24]), anchor, s)
-    returned = wide.describe(anchor, protocol.decode(packet(anchor)))
-    assert returned["axes"][2]["available"]
-    assert returned["axes"][2]["upper"] > anchor[2]
+        wide.WideMove.validate(3, m.si([-40, 95, 88, -24]), anchor, s, workspace=area)
 
 
 def test_trial_rejects_external_pose_before_enable_and_after_disable():
@@ -905,8 +980,8 @@ def test_trial_rejects_external_pose_before_enable_and_after_disable():
     )
     with pytest.raises(TrialBlocked) as blocked:
         trial(robot, "hardware", True)
-    assert blocked.value.blockers == ["not_ready", "outside_workcell"]
-    s.update(enabled=False, mode="disabled")
+    assert blocked.value.blockers == ["not_ready", "workcell_status_unknown"]
+    s.update(enabled=False, mode="disabled", outside_workcell=True)
     with pytest.raises(TrialBlocked, match="outside_workcell"):
         trial(robot, "hardware", True)
     s.update(outside_workcell=False, stop_unconfirmed=True)
@@ -971,7 +1046,7 @@ def test_each_wide_speed_respects_direction_and_final_wire_ratio(axis, sign, cap
             WideMove.validate(axis, target, origin, state, speed_j=bad)
 
 
-def test_backend_rejects_self_interference_even_inside_a_declared_cell(device):
+def test_backend_uses_declared_cell_without_a_second_body_model(device):
     from dobot_control.wide import WideMove
 
     device.q = m.si([65, 125, 150, 0])
@@ -997,10 +1072,11 @@ def test_backend_rejects_self_interference_even_inside_a_declared_cell(device):
         target = m.si([82, 125, 150, 0])
         WideMove.validate(1, target, c.wide_anchor, c.read(), workspace=c.workspace)
         op = next(op for op, cmd in admission.WIDE.items() if cmd == (1, 10))
-        with pytest.raises(ValueError, match="自碰撞"):
-            authorize(c, op, target)
-        assert c.read()["command_ready"] and not any(port == 30003 for port, _ in device.log)
-        authorize(c, op, m.si([60, 125, 150, 0]))
+        with pytest.raises(ValueError):
+            authorize(c, op, m.si([85, 125, 150, 0]))
+        authorize(c, op, target)
+        assert not any(port == 30003 for port, _ in device.log)
+        assert c.read()["firmware_motion"]["positions"] == pytest.approx(target)
 
 
 def test_speed_is_bound_to_one_shot_authorization(device):

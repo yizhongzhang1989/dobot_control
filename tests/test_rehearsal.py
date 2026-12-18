@@ -1,10 +1,10 @@
-"""Nominal collision screening is independent of any live device or command port."""
+"""Joint rehearsal and flange solutions never use command ports."""
 
 import math
 
 import pytest
 
-from dobot_control import clearance as c, model as m
+from dobot_control import model as m, rehearsal
 
 
 def q(a, b, z=150, r=0):
@@ -42,26 +42,6 @@ def test_flange_review_exposes_other_branch_without_changing_local_planner():
             m.flange_solutions(bad)
 
 
-def test_individually_legal_joints_may_fold_into_mast():
-    safe = q(65, 125)
-    risk = q(82, 125)
-    assert c.screen(safe, safe)["status"] == "clear"
-    assert c.screen(safe, risk)["pair"] == "forearm_mast"
-    with pytest.raises(ValueError, match="自碰撞"):
-        c.require_clear(safe, risk)
-    c.require_clear(q(-65, -125), q(-60, -125))
-
-
-def test_two_safe_endpoints_do_not_prove_the_sweep():
-    start, end = q(85, 0), q(0, 130)
-    for pose in (start, end):
-        c.require_clear(pose, pose)
-    assert c.clearance(start[0], end[1], 0.15)[0] < 0
-    for a, b in [(start, end), (end, start)]:
-        with pytest.raises(ValueError, match="自碰撞"):
-            c.require_clear(a, b)
-
-
 def test_singularity_is_a_warning_without_changing_measured_pose():
     start = q(0, 60)
     info = dict(model="Dobot M1 Pro", backend="hardware", joint_names=m.NAMES, instance_id="rig")
@@ -73,8 +53,9 @@ def test_singularity_is_a_warning_without_changing_measured_pose():
         positions=start.copy(),
         frames={"revision": 1},
     )
-    plan = c.preview(info, state, [q(0, -60), q(0, -60, 190, 220)])
-    assert plan["clear"] and not plan["motion_authorized"]
+    plan = rehearsal.preview(info, state, [q(0, -60), q(0, -60, 190, 220)])
+    assert not plan["collision_checked"] and not plan["motion_authorized"]
+    assert "clear" not in plan and all("status" not in item for item in plan["segments"])
     assert [item["near_singularity"] for item in plan["segments"]] == [True, False]
     assert plan["samples"][0] == state["positions"] == start
     assert plan["samples"][-1] == q(0, -60, 190, 220)
@@ -85,7 +66,7 @@ def test_singularity_is_a_warning_without_changing_measured_pose():
         dict(motion={"id": "abc"}),
     ]:
         with pytest.raises(RuntimeError):
-            c.preview(info, dict(state, **bad), [q(0, 30)])
+            rehearsal.preview(info, dict(state, **bad), [q(0, 30)])
     for invalid in [[], [q(0, 30)] * 33, [[math.nan, 0, 0.1, 0]], [q(86, 0)]]:
         with pytest.raises(ValueError):
-            c.preview(info, state, invalid)
+            rehearsal.preview(info, state, invalid)

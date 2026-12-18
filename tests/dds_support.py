@@ -1,6 +1,7 @@
 """Isolated ROS processes with local-only firmware sockets; no physical host option."""
 
 from contextlib import contextmanager, ExitStack
+import math
 import os
 from pathlib import Path
 import signal
@@ -14,6 +15,25 @@ from dobot_control.admission import KEY_ENV
 from loopback import Device
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def assert_sim_snapshot(info, state):
+    """The generic teleop validator requires a velocity stream; M1 uses discrete moves."""
+    from dobot_control import model as m
+
+    assert info["api_version"] == "1.0" and info["backend"] == "sim"
+    assert {"movej", "movel", "movec", "trajectory", "stop"} <= set(info["capabilities"])
+    assert not {"servo_joints", "servo_pose", "servo_twist"}.intersection(info["capabilities"])
+    assert info["joint_names"] == state["joint_names"] == m.NAMES
+    assert info["control_rate_hz"] == 125
+    assert [(v["lower"], v["upper"], v["velocity"]) for v in info["joint_limits"]] == m.BOUNDS
+    for key in ("positions", "target_positions"):
+        m.checked(state[key])
+    for key in ("velocities", "efforts"):
+        m.vector(state[key])
+    m.xyzr(state["tcp_pose"])
+    assert state["connected"] is True and state["enabled"] is False and state["errors"] == []
+    assert 0 <= state["feedback_age"] < math.inf
 
 
 @contextmanager
@@ -53,30 +73,23 @@ def firmware():
 
 
 @contextmanager
-def manager(tmp_path, backend="sim", write=False, *, app=False, wide=False):
+def manager(
+    tmp_path,
+    backend="sim",
+    write=False,
+    *,
+    app=False,
+    wide=False,
+    point=False,
+    jog=False,
+    controllers=None,
+):
     from robot_application_toolkit.ros2_control import Ros2ControlTransport
 
     assert os.environ.get("ROBOT_TEST_ROS") == "1"
     assert os.environ.get("ROS_LOCALHOST_ONLY") == "1"
     assert os.environ["ROS_DOMAIN_ID"] not in ("0", "42")
     ns = "/m1_manager_" + uuid.uuid4().hex[:8]
-    source = """
-import os, sys
-from launch import LaunchDescription,LaunchService
-from dobot_control.ros2_launch import manager_actions,KEY_ENV,CANCEL_ENV
-from launch.actions import ExecuteProcess
-ns,backend,config,python,app,wide=sys.argv[1:]
-env={k:os.environ[k] for k in (KEY_ENV,CANCEL_ENV)} if KEY_ENV in os.environ else {}
-service=LaunchService(argv=[],noninteractive=True)
-nodes=manager_actions(ns,backend,'127.0.0.1',bool(env),python,controllers=config,session_env=env,wide_motion=wide=="True")
-if app=="True":
-    assert backend=="hardware" and env
-    nodes.append(ExecuteProcess(cmd=[python,"-m","dobot_control.runtime","--namespace",ns,
-                  "--backend","hardware","--host","127.0.0.1","--allow-motion"],
-                  additional_env=env,output="screen"))
-service.include_launch_description(LaunchDescription(nodes))
-raise SystemExit(service.run())
-"""
     env = dict(
         os.environ,
         XDG_STATE_HOME=str(tmp_path),
@@ -88,14 +101,21 @@ raise SystemExit(service.run())
         proc = subprocess.Popen(
             [
                 os.getenv("DOBOT_ROS_PYTHON", "/usr/bin/python3"),
-                "-c",
-                source,
+                str(ROOT / "tests/loopback_manager.py"),
                 ns,
                 backend,
-                str(ROOT / "config/ros2_controllers.yaml"),
+                str(controllers or ROOT / "config/ros2_controllers.yaml"),
                 sys.executable,
-                str(app),
-                str(wide),
+                *[
+                    flag
+                    for flag, enabled in (
+                        ("--app", app),
+                        ("--wide", wide),
+                        ("--point", point),
+                        ("--jog", jog),
+                    )
+                    if enabled
+                ],
             ],
             cwd=tmp_path,
             env=env,

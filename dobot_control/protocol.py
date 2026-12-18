@@ -4,6 +4,7 @@ import json
 import math
 import re
 import socket
+from contextlib import nullcontext
 import struct
 import threading
 import time
@@ -88,6 +89,9 @@ def decode(data):
         tcp_pose=pose(x / 1000, y / 1000, z / 1000, math.radians(r)) if frames_ok else None,
         native_xyzr=[x, y, z, r],
         speed_scaling=scale,
+        hand_type=data[1008],
+        linear_speed_ratio=data[1019],
+        linear_acceleration_ratio=data[1021],
         joint_speed_ratio=data[1016],
         joint_acceleration_ratio=data[1017],
         payload_kg=mass,
@@ -153,6 +157,10 @@ def receive_reply(sock, command, deadline):
         if not chunk:
             raise ConnectionError("command connection closed")
         reply.extend(chunk)
+    return parse_reply(reply, command)
+
+
+def parse_reply(reply, command):
     # GetErrorID may contain pretty-printed JSON. Never consume a second reply.
     match = re.fullmatch(r"(-?\d+),\{([^;]*)\},([^;\r\n]+);", reply.decode("ascii").strip())
     if not match or match[3].casefold() != command.casefold():
@@ -170,14 +178,19 @@ class MotionExchange:
     blocking connect/recv, retry or partial-send continuation on that path.
     """
 
-    def __init__(self, host, command):
+    def __init__(self, host, command, *, connection=None):
         self.command = command
         self.payload = command.encode("ascii")
         self.cancelled = False
         self.dispatched = threading.Event()
         self.deadline = None
+        self.sent_at = None
+        self.ack_at = None
         self.reply = None
-        self.socket = socket.create_connection((host, 30003), timeout=0.2)
+        self.owned = connection is None
+        self.socket = (
+            socket.create_connection((host, 30003), timeout=0.2) if self.owned else connection
+        )
         self.socket.setblocking(False)
 
     def send_once(self, *, send_before, guard):
@@ -190,16 +203,20 @@ class MotionExchange:
         self.deadline = now + 0.4
         if self.socket.send(self.payload) != len(self.payload):
             raise ConnectionError("short firmware write; result unknown, not retried")
+        self.sent_at = now
         self.dispatched.set()
 
     def wait_for_reply(self, send_before):
         try:
-            with self.socket:
+            with self.socket if self.owned else nullcontext():
                 if not self.dispatched.wait(max(0.0, send_before - time.monotonic())):
                     raise TimeoutError("single-use endpoint expired before dispatch")
                 if self.cancelled:
                     return
                 receive_reply(self.socket, self.command, self.deadline)
+                self.ack_at = time.monotonic()
+                if self.ack_at > self.deadline:
+                    raise TimeoutError("firmware acknowledgement arrived after deadline")
                 self.reply = True
         except (OSError, RuntimeError, ValueError) as exc:
             self.reply = exc
@@ -207,14 +224,56 @@ class MotionExchange:
     def cancel(self):
         self.cancelled = True
         self.dispatched.set()
+        if not self.owned and self.deadline is None:
+            return
         try:
             self.socket.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
 
 
-def mode_query(host):
+def connected_request(connection, command, timeout=0.4):
+    """Ordered request on the gesture's worker-owned socket. No reconnect or retry."""
+    connection.settimeout(0.2)
+    connection.sendall(command.encode("ascii"))
+    return receive_reply(connection, command, time.monotonic() + timeout)
+
+
+def mode_query(host, *, connection=None):
+    if connection is not None:
+        return int(connected_request(connection, "RobotMode()"))
     return int(request(host, 29999, "RobotMode()"))
+
+
+def alarm_groups(raw):
+    groups = json.loads(raw)
+    if (
+        not isinstance(groups, list)
+        or len(groups) not in (5, 6, 7)
+        or not all(
+            isinstance(group, list) and all(type(code) is int for code in group) for group in groups
+        )
+    ):
+        raise ValueError("invalid controller/servo alarm groups")
+    return groups
+
+
+def read_alarm(host):
+    """Controller group first, then individual servo groups. No automatic reset."""
+    groups = alarm_groups(request(host, 29999, "GetErrorID()"))
+    notes = []
+    for i, group in enumerate(groups):
+        for code in group:
+            if i == 0 and 64 <= code <= 71:
+                joint = (code - 64) // 2 + 1
+                sign, reverse = ("负", "+") if code % 2 else ("正", "-")
+                notes.append(
+                    f"报警 {code}：J{joint} {sign}向限位，请在 DobotStudio Pro 中向 J{joint}{reverse} 点动脱离限位"
+                )
+            else:
+                source = f"伺服 {i}" if i else "控制器"
+                notes.append(f"{source}报警 {code}")
+    return dict(groups=groups, message="；".join(notes) or "控制器处于报警模式，暂未返回报警码")
 
 
 def read_dashboard(host):
@@ -228,16 +287,7 @@ def read_dashboard(host):
                 if not 1 <= value < len(MODES):
                     raise ValueError("invalid mode")
             elif name == "GetErrorID":
-                value = json.loads(raw)
-                if (
-                    not isinstance(value, list)
-                    or len(value) not in (5, 6, 7)
-                    or not all(
-                        isinstance(group, list) and all(type(code) is int for code in group)
-                        for group in value
-                    )
-                ):
-                    raise ValueError("invalid controller/servo alarm groups")
+                value = alarm_groups(raw)
             else:
                 fields = [v.strip() for v in raw.split(",")]
                 if name == "GetAngle" and len(fields) == 6:
@@ -283,9 +333,13 @@ def _joint_args(q):
     return ",".join(f"{v:.6f}" for v in native(q))
 
 
-def verify_target(host, q):
+def verify_target(host, q, *, connection=None):
     """Check the firmware FK without queueing a target."""
-    raw = request(host, 29999, f"PositiveSolution({_joint_args(q)},0,0)")
+    cmd = f"PositiveSolution({_joint_args(q)},0,0)"
+    if connection is None:
+        raw = request(host, 29999, cmd)
+    else:
+        raw = connected_request(connection, cmd)
     actual = vector([float(v) for v in raw.split(",")])
     expected = xyzr(fk(q))
     if not (
@@ -295,6 +349,30 @@ def verify_target(host, q):
         raise ValueError("firmware solution disagrees with M1 Pro target")
 
 
-def joint_command(q, speed=1, acceleration=1):
+def joint_command(q, speed=1, acceleration=1, *, blend=0):
     """Serialize the already validated joint endpoint and direction-specific ratios."""
-    return f"JointMovJ({_joint_args(q)},SpeedJ={speed},AccJ={acceleration},CP=0)"
+    return f"JointMovJ({_joint_args(q)},SpeedJ={speed},AccJ={acceleration},CP={blend})"
+
+
+def linear_command(xyzr_si, speed, acceleration):
+    args = cartesian_args(xyzr_si)
+    return f"MovL({args},User=0,Tool=0,SpeedL={speed},AccL={acceleration},CP=0)"
+
+
+def cartesian_args(xyzr_si):
+    x, y, z, r = vector(xyzr_si)
+    values = (1000 * x, 1000 * y, 1000 * z, math.degrees(r))
+    return ",".join(f"{v:.6f}" for v in values)
+
+
+def verify_line(host, move, *, send_before, guard):
+    # GetPose describes the measured elbow, not the sticky planning hand.
+    # Select it only for a signed line and fence the setting before solving.
+    hand = int(move.start[1] > 0)
+    request(host, 29999, f"SetArmOrientation({hand})", send_before=send_before, guard=guard)
+    request(host, 30003, "Sync()", send_before=send_before)
+    args = cartesian_args(move.line.end)
+    raw = request(host, 29999, f"InverseSolution({args},0,0)", send_before=send_before)
+    solved = si([float(v) for v in raw.split(",")])
+    if not near(solved, move.target):
+        raise RuntimeError("固件逆解与预检肘位或腕轴不一致，未发送 MovL")

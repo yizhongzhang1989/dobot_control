@@ -88,7 +88,8 @@ def test_read_only_rehearsal_matches_ros_and_invalidates_on_motion(wide_dashboar
     device, robot, web = wide_dashboard
     points = [[-10, 30, 140, 0], [20, 0, 150, 0], [84, 128, 150, 0]]
     preview = robot.preview_joint_path([m.si(row) for row in points])
-    assert not preview["motion_authorized"] and preview["segments"][-1]["status"] != "clear"
+    assert not preview["motion_authorized"] and not preview["collision_checked"]
+    assert "clear" not in preview and "pair" not in preview["segments"][-1]
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=["--disable-webgl"])
         try:
@@ -121,7 +122,8 @@ def test_read_only_rehearsal_matches_ros_and_invalidates_on_motion(wide_dashboar
             page.locator("#preview-play").click()
             page.wait_for_function("()=>Number(document.querySelector('#preview-scrub').value)<50")
             page.locator("#preview-play").click()
-            assert "小臂与立柱" in page.locator("#preview-summary").inner_text()
+            summary = page.locator("#preview-summary").inner_text()
+            assert "未检查自碰撞" in summary and "奇异" in summary and "干涉" not in summary
             page.locator("#preview-scrub").evaluate(
                 "e=>{e.value=32;e.dispatchEvent(new Event('input'))}"
             )
@@ -254,6 +256,11 @@ def test_browser_wide_through_manager(wide_dashboard, tmp_path):
                 wait_for_dispatch(device, robot, item)
                 # Reflect the actual wire command, not the UI draft or ROS request.
                 cmd = next(cmd for _, cmd in reversed(device.log) if cmd.startswith("JointMovJ("))
+                assert item["controller"] == "joint_trajectory_controller"
+                if route == "movej":
+                    assert "SpeedJ=1,AccJ=2," in cmd
+                else:
+                    assert f"SpeedJ={item['speed_j']},AccJ=6," in cmd
                 device.q = m.si([float(x) for x in cmd.split("(")[1].split(",")[:4]])
                 device.mode = 5
                 await_arrival(item)
@@ -261,12 +268,13 @@ def test_browser_wide_through_manager(wide_dashboard, tmp_path):
                 assert device.q == pytest.approx(item["positions"], abs=1e-7)
 
             page.locator("#joint-fine").click()
+            page.locator("#fine-acc").press("ArrowRight")
             for button in ["#plus-0", "#plus-1", "#plus-1", "#plus"]:
                 click_motion(button, "movej")
             assert device.q == pytest.approx(
                 [0.1 + m.SCALE[0], 0.6 + 2 * m.SCALE[1], 0.101, 0.2], abs=1e-7
             )
-            assert page.locator("#plus-1").is_disabled()
+            assert page.locator("#plus-1").is_enabled()
             assert page.locator("#minus-1").is_enabled()
             page.locator("#step").select_option("5")
             for _ in range(2):
@@ -280,7 +288,15 @@ def test_browser_wide_through_manager(wide_dashboard, tmp_path):
             assert page.locator("#wide-execute").is_disabled()
             assert page.locator("#wide-target").input_value() == "160"
             speed.select_option("9")
-            assert page.locator("#wide-execute").is_enabled()
+            page.locator("#wide-acc").press("ArrowRight")
+            # Moving between speed options can straddle the 120 ms freshness
+            # gate. Require a fresh, still-identical draft before dispatch.
+            page.wait_for_function(
+                """() => document.querySelector('#wide-speed').value === '9'
+                    && document.querySelector('#wide-target').value === '160'
+                    && !document.querySelector('#wide-execute').disabled
+                    && parseInt(document.querySelector('#age').textContent, 10) < 65"""
+            )
             assert sum(cmd.startswith("JointMovJ") for _, cmd in device.log) == 6
             with page.expect_response("**/api/wide-joint") as reply:
                 page.evaluate("window.startCut = true")
@@ -304,7 +320,9 @@ def test_browser_wide_through_manager(wide_dashboard, tmp_path):
             assert speeds["source"] == "30004" and speeds["samples"] > 50
             assert speeds["peak_si"][2] == pytest.approx((0.160 - 0.111) / 0.7)
             assert speeds["speed_j"] == 9 and not speeds["override_seen"]
-            assert "SpeedJ=9,AccJ=5" in device.log[-1][1]
+            assert result["controller"] == "joint_trajectory_controller"
+            assert result["jtc_status"] == "succeeded"
+            assert "SpeedJ=9,AccJ=6" in device.log[-1][1]
             assert web.motion(task["id"])["measured_speeds"] == speeds
             assert "已到位" in page.locator("#wide-outcome").inner_text()
             measured = page.locator("#wide-measured").inner_text()
@@ -409,11 +427,25 @@ def test_two_dashboards_and_ros_share_one_arm(wide_dashboard):
             )
             assert robot.motion(second["id"])["status"] == "cancelled"
             assert not robot.query_state()["command_ready"]
+            a.wait_for_function(
+                "()=>document.querySelector('#result').textContent.includes('已取消')"
+            )
+            for page in (a, b):
+                assert page.locator("#warning").is_hidden()
+                assert page.locator("#result").get_attribute("data-kind") != "error"
+                assert "重新使能" in page.locator("#command-state").inner_text()
             enable(b)
             third = submit(b, 120)
             b.close()
             time.sleep(3.15)
-            assert robot.motion(third["id"])["status"] == "running"
+            observed = robot.motion(third["id"])
+            if observed["status"] != "running":
+                state = robot.query_state()
+                pytest.fail(
+                    f"Closing the submitting page interrupted the move: {observed}; "
+                    f"driver={state.get('firmware_motion')}, errors={state.get('errors')}, "
+                    f"clock={state.get('feedback_clock')}, commands={device.log}"
+                )
             finish(third)
             fourth = robot.move_wide_joint(3, 0.13, start_state=robot.query_state())
             wait(lambda: device.mode == 7)
@@ -516,6 +548,13 @@ def test_observe_original_motion_after_display_disconnect(wide_dashboard, tmp_pa
                 exported = json.loads(download.value.path().read_text())
                 assert exported["local_only"] and exported["motion_traces"][0] == entry
                 assert "state" not in exported
+                if outcome == "external-stop":
+                    page.evaluate("window.cut=false")
+                    page.locator("[data-tab=control]").click()
+                    page.wait_for_function(
+                        "()=>document.querySelector('#result').textContent.includes('已取消 · 反馈已恢复')"
+                    )
+                    assert page.locator("#warning").is_hidden()
             final = robot.query_state()
             record = dict(
                 original=robot.motion(task["id"]),

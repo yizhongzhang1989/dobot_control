@@ -82,6 +82,21 @@ def exercise_browser(port, client):
             assert client.query_state()["positions"][2] == pytest.approx(
                 before["positions"][2] + 0.001, abs=0.0001
             )
+            assert not page.locator("#drag-follow, #follow-hold, #drag-live").count()
+            click("[data-motion=tcp]")
+            assert not page.locator("#jog-tcp").is_visible()
+            click("[data-handle=yaw]")
+            ring = page.locator("[data-axis=R] circle").bounding_box()
+            x, y = ring["x"] + ring["width"] / 2, ring["y"] + ring["height"] / 2
+            initial = client.query_state()["positions"]
+            old_yaw = page.locator("#cart-target-3").input_value()
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 4, y - 10, steps=6)
+            page.mouse.up()
+            assert page.locator("#cart-target-3").input_value() != old_yaw
+            assert client.query_state()["positions"] == pytest.approx(initial)
+            assert not any("/api/stream/" in url for url in requests)
             click("#stop")
             done("已停止")
             assert not client.query_state()["command_ready"]

@@ -3,7 +3,7 @@
 import argparse
 import json
 
-from . import model, wide
+from . import model
 
 
 class TrialBlocked(RuntimeError):
@@ -44,15 +44,9 @@ def _check_start(info, state):
     ):
         blockers.append("controller_busy")
     outside = state.get("outside_workcell")
-    anchor = state.get("wide_anchor")
-    # Older commissioning servers expose only the original relative envelope.
-    # Never infer limits for a surveyed installation from an anchor alone.
-    if outside is None and state.get("wide_motion") and anchor:
-        if (state.get("wide_joint") or {}).get("workspace_revision"):
-            blockers.append("workcell_status_unknown")
-        else:
-            q = wide.held_position(state["positions"], state.get("fine_anchor"))
-            outside = not wide.inside(anchor, q, wide.ROUNDING)
+    # The first enable pose cannot describe the deployment's working area.
+    if outside is None and state.get("wide_motion"):
+        blockers.append("workcell_status_unknown")
     if outside:
         blockers.append("outside_workcell")
     if state.get("rearm_outside_anchor"):
@@ -67,7 +61,7 @@ def trial(robot, backend, execute):
         raise RuntimeError("wrong model or backend")
     initial = robot.query_state()
     _check_start(info, initial)
-    start = model.checked(initial["positions"])
+    start = model.measured(model.start_positions(initial))
     target = start.copy()
     target[2] += 0.001
     model.checked(target)
@@ -81,12 +75,12 @@ def trial(robot, backend, execute):
         raise RuntimeError("no movej; server is read-only")
     current = robot.query_state()
     _check_start(info, current)
-    if current["enabled"] != powered or not model.near(start, current["positions"]):
+    if current["enabled"] != powered or not model.near(start, model.start_positions(current)):
         raise RuntimeError("power or start changed before trial")
     try:
         if not powered:
             robot.enable()
-        if not model.near(robot.query_state()["positions"], start):
+        if not model.near(model.start_positions(robot.query_state()), start):
             raise RuntimeError("start changed during enable")
         report["measured"] = []
         for goal in (target, start):

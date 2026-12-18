@@ -8,9 +8,11 @@ import uuid
 
 import numpy as np
 
-from . import admission, model as m
-from .clearance import require_clear
-from .wide import WideMove, fine_step_allowed, path_allowed, setup_issue
+from . import admission, model as m, point
+from .jog_control import JogControl
+from .hardware import FREEZE_LIMIT
+from .jtc import JointEndpoint
+from .wide import WideMove, acceleration, fine_step_allowed, path_allowed, setup_issue
 
 
 def duration_s(value):
@@ -21,7 +23,7 @@ def duration_s(value):
     return value
 
 
-class Motions:
+class Motions(JogControl):
     def _finish(self, status, error=""):
         if self.active:
             if status == "succeeded":
@@ -44,20 +46,31 @@ class Motions:
         with self._lock:
             if sim and self.hardware:
                 raise RuntimeError("This motion is unavailable on the four-axis queue firmware")
-            start = self._ready()["positions"]
-            if self.stream:
-                raise RuntimeError("Stop streaming before submitting a plan")
-            return np.asarray(start), self._generation
+            start = m.start_positions(self._ready())
+            if self.jog_session:
+                raise RuntimeError("End jogging before submitting a plan")
+            # Only the simulation planner needs an ndarray. Keep measured
+            # hardware positions in the same SI list format as ROS commands.
+            return (m.vector(start) if self.hardware else np.asarray(start)), self._generation
 
     def _wide_joint(
-        self, *, axis, position, anchor, start, frames_revision, feedback_generation, speed_j=None
+        self,
+        *,
+        axis,
+        position,
+        anchor,
+        start,
+        frames_revision,
+        feedback_generation,
+        speed_j=None,
+        acc_j=None,
     ):
         with self._lock:
             if not self.wide_allowed:
                 raise RuntimeError("Large travel not authorized for this manager")
             state = self._ready()
             # Before the first accepted command the UI previews from the
-            # live pose. Never let a client choose the cumulative origin.
+            # live pose. Never let a client choose the session origin.
             origin = state["wide_anchor"]
             if origin is None and state.get("attach_pending"):
                 origin = state["positions"]
@@ -89,10 +102,129 @@ class Motions:
                 state["hardware_anchor"],
                 self.workspace,
                 speed_j=speed_j,
+                acc_j=acc_j,
             )
-            return self._submit("wide_joint", state["positions"], q, self._generation, wide=move)
+            return self._submit(
+                "wide_joint", m.start_positions(state), q, self._generation, wide=move
+            )
 
-    def movej(self, positions=None, duration=None, *, joint_goal_tolerances=None, wide=None):
+    def _preview_point(self, *, speed_j, positions=None, pose=None, frame="base", acc_j=None):
+        with self._lock:
+            if not self.point_allowed:
+                raise RuntimeError("此控制器未开放点到点运动")
+            s = self.state()
+            if issue := point.review_issue(s, FREEZE_LIMIT):
+                raise RuntimeError(issue)
+            if self.surveyed and s["frames"]["tcp"]["active"] != "flange":
+                raise ValueError("现场工作区只适用于法兰配置")
+            if issue := setup_issue(s):
+                raise ValueError(issue)
+            start = s["wide_joint"]["held"]
+            goal = point.target_for(self.model, start, positions=positions, pose=pose, frame=frame)
+            if pose is not None:
+                tool = s["frames"]["tool"]["position"]
+                if (
+                    math.hypot(*tool[:2]) > 1e-8
+                    and abs(sum(goal[i] - start[i] for i in (0, 1, 3))) > 1e-7
+                ):
+                    raise ValueError("偏心 TCP 旋转时不能保证直线，请保持 R 不变或切换法兰")
+            target = point.plan(
+                start,
+                goal,
+                self.workspace,
+                speed_j,
+                self.parameters.values["motion.step_scale"],
+                straight=pose is not None,
+                acc_j=acc_j,
+            )
+            valid_s = 30
+            token = uuid.uuid4().hex
+            identity = point.identity(s)
+            while len(self._point_plans) >= 16:
+                self._point_plans.pop(next(iter(self._point_plans)))
+            self._point_plans[token] = (
+                time.monotonic() + valid_s,
+                identity,
+                tuple(start),
+                target,
+            )
+            endpoint = dict(positions=target.goal, speed_j=target.speed, acc_j=target.acc_j)
+            return dict(
+                plan_id=token,
+                instance_id=self.instance,
+                identity=identity,
+                start=start,
+                tcp_pose=self.model.fk(target.goal),
+                interpolation="MovL" if target.line else "JointMovJ",
+                path=target.line.samples if target.line else None,
+                valid_s=valid_s,
+                **endpoint,
+                # Existing clients may inspect the single endpoint as a list.
+                segments=[dict(endpoint, label="TCP 直线" if target.line else "直达")],
+                collision_checked=False,
+                motion_authorized=False,
+            )
+
+    def _execute_point(self, plan_id, *, linear):
+        with self._lock:
+            if not self.point_allowed or not isinstance(plan_id, str):
+                raise ValueError("需要点到点运动预检")
+            plan = self._point_plans.pop(plan_id, None)
+            if plan is None:
+                raise ValueError("预检不存在或已用过，请重新检查")
+            expires, identity, start, target = plan
+            s = self._ready()
+            if (
+                time.monotonic() >= expires
+                or identity != point.identity(s)
+                or not m.near(start, m.start_positions(s))
+                or s["feedback_age"] >= 0.12
+                or s.get("feedback_frozen")
+            ):
+                raise ValueError("起点、设置或状态已变化，请重新检查")
+            if (target.line is not None) != linear:
+                raise ValueError("预检类型与执行请求不一致")
+            move = point.validate_move(
+                target.goal,
+                s.get("wide_anchor") or start,
+                s,
+                s.get("hardware_anchor") or start,
+                self.workspace,
+                target.speed,
+                self.parameters.values["motion.step_scale"],
+                straight=linear,
+                acc_j=target.acc_j,
+            )
+            return self._submit(
+                "point", m.start_positions(s), list(target.goal), self._generation, wide=move
+            )
+
+    def movej(
+        self,
+        positions=None,
+        duration=None,
+        *,
+        joint_goal_tolerances=None,
+        wide=None,
+        point_id=None,
+        jog=None,
+        acc_j=None,
+    ):
+        if acc_j is not None and (
+            not self.hardware or self.stroke or any(v is not None for v in (wide, point_id, jog))
+        ):
+            raise ValueError("此请求不接受额外的关节加速度")
+        if jog is not None:
+            if any(
+                v is not None for v in (positions, duration, joint_goal_tolerances, wide, point_id)
+            ):
+                raise ValueError("点动与定位不能混用")
+            with self._lock:
+                return self._jog(jog)
+        if point_id is not None:
+            if any(v is not None for v in (positions, duration, joint_goal_tolerances, wide)):
+                raise ValueError("点到点执行只接受已预检的编号")
+            return self._execute_point(point_id, linear=False)
         if wide is not None:
             if not isinstance(wide, dict) or any(
                 v is not None for v in (positions, duration, joint_goal_tolerances)
@@ -113,7 +245,13 @@ class Motions:
             hold = self.state()["hardware_anchor"]
             if hold is None or not fine_step_allowed(start, hold, goal, steps):
                 raise ValueError("Outside the single-step or initial commissioning envelope")
-            return self._submit("movej", start, goal, generation)
+            return self._submit(
+                "movej",
+                start,
+                goal,
+                generation,
+                acc_j=acceleration(acc_j, 1) if not self.stroke else None,
+            )
         tolerances = self.parameters.values["motion.goal_tolerances"]
         if joint_goal_tolerances is not None:
             tolerances = m.vector(joint_goal_tolerances)
@@ -145,7 +283,13 @@ class Motions:
         plan = self.planner.trajectory(start, points, joint_names)
         return self._submit("trajectory", start, plan.positions[-1].tolist(), generation, plan)
 
-    def movel(self, pose, **options):
+    def movel(self, pose=None, *, point_id=None, **options):
+        if point_id is not None:
+            if pose is not None or options:
+                raise ValueError("直线执行只接受已预检的编号")
+            return self._execute_point(point_id, linear=True)
+        if pose is None:
+            raise ValueError("需要 TCP 目标")
         return self._cartesian(pose, None, **options)
 
     def movec(self, via, pose, **options):
@@ -197,6 +341,8 @@ class Motions:
     def _handoff(self, task, generation, axis, cancel_epoch):
         """Fence every handoff step. There is one reserved task and no next-goal queue."""
 
+        goal = list(self._goal)
+
         def current():
             if self.active is not task or self._generation != generation:
                 raise RuntimeError("Submission cancelled")
@@ -207,7 +353,8 @@ class Motions:
         try:
             # The manager rejects claims while disarmed. Never block stop
             # or publication behind a ROS service response.
-            for controller in (None, self.transport.position_controller):
+            jtc = task["controller"] == self.transport.trajectory_controller
+            for controller in (None, task["controller"]):
                 with self._lock:
                     current()
                 self.transport.select(controller)
@@ -217,28 +364,42 @@ class Motions:
                     data = self.transport.read()
                     if (
                         data["ros2_control"].get("claimed")
-                        and self.transport.publisher.get_subscription_count()
+                        and (
+                            self.transport.action.server_is_ready()
+                            if jtc
+                            else self.transport.publisher.get_subscription_count()
+                        )
                         and data.get("firmware_input") == "idle"
                     ):
                         break
                 time.sleep(0.006)
             with self._lock:
                 current()
-                if not m.near(self._origin, data["positions"]):
+                if not m.near(self._origin, m.start_positions(data)):
                     raise RuntimeError("Start changed before hardware authorization")
                 deadline = self._started + 1.2
             ticket = admission.authorize_target(
                 self.transport,
-                task["positions"],
+                goal,
                 valid_until=deadline,
                 wide_axis=axis,
+                straight=task.get("interpolation") == "MovL",
                 speed_j=task.get("speed_j"),
+                acc_j=task.get("acc_j") if jtc else None,
                 cancel_epoch=cancel_epoch,
             )
             with self._lock:
                 current()
                 self._ticket = ticket
-                self.transport.position(task["positions"])
+                if jtc:
+                    # JTC sees the actual encoder value, including any small
+                    # brake release offset outside the nominal model limits.
+                    self._action = JointEndpoint(
+                        self.transport, data["positions"], goal, self._hardware_timeout
+                    )
+                    task["jtc_status"] = "submitted"
+                else:
+                    self.transport.position(goal)
                 self._dispatched = time.monotonic()
                 task["handoff_s"] = self._dispatched - self._started
                 task["firmware_status"] = "prepared"
@@ -251,31 +412,33 @@ class Motions:
                 ):
                     self._abort(f"Submission failed: {exc}")
 
-    def _submit(self, kind, start, goal, generation, plan=None, tolerances=None, *, wide=None):
+    def _submit(
+        self, kind, start, goal, generation, plan=None, tolerances=None, *, wide=None, acc_j=None
+    ):
         with self._lock:
             if self.hardware:
                 cancel_epoch = admission.cancel_generation()
             current = self._ready()
             if (
                 generation != self._generation
-                or self.stream
-                or not m.near(start, current["positions"])
+                or self.jog_session
+                or not m.near(start, m.start_positions(current))
             ):
                 raise RuntimeError("Control state or pose changed while planning")
             if self.workspace and (problem := setup_issue(current)):
                 raise ValueError(problem)
             if self.hardware:
-                require_clear(current["positions"], goal)
+                m.measured(m.start_positions(current))
 
             def check_path(s):
                 if self.wide_allowed and not path_allowed(
                     s["wide_anchor"] or s["positions"],
-                    s["positions"],
+                    m.start_positions(s),
                     goal,
                     s["hardware_anchor"],
                     self.workspace,
                 ):
-                    raise ValueError("路径超出当前工作区，请分轴移动并核对 J3 高度及区域边界")
+                    raise ValueError("目标不在当前允许的运动范围内")
 
             check_path(current)
             if current.get("attach_pending"):
@@ -285,11 +448,23 @@ class Motions:
                 if (
                     not self.armed
                     or not attached["command_ready"]
-                    or not m.near(start, attached["positions"])
+                    or not m.near(start, m.start_positions(attached))
                 ):
                     raise RuntimeError("接入期间位置变化，未发送目标")
                 check_path(attached)
-                if wide:
+                if kind == "point":
+                    point.validate_move(
+                        goal,
+                        attached["wide_anchor"],
+                        attached,
+                        attached["hardware_anchor"],
+                        self.workspace,
+                        wide.speed,
+                        self.parameters.values["motion.step_scale"],
+                        straight=wide.line is not None,
+                        acc_j=wide.acceleration if not wide.line else None,
+                    )
+                elif wide:
                     WideMove.validate(
                         wide.axis,
                         goal,
@@ -299,6 +474,7 @@ class Motions:
                         attached["hardware_anchor"],
                         self.workspace,
                         speed_j=wide.speed,
+                        acc_j=wide.acceleration,
                     )
                 elif not fine_step_allowed(
                     attached["positions"], attached["hardware_anchor"], goal, self._steps()
@@ -312,7 +488,7 @@ class Motions:
             self._tolerances = tolerances or self.parameters.values.get(
                 "motion.goal_tolerances", m.TOL
             )
-            direct = self.hardware or plan.duration == 0
+            direct = bool(wide and wide.line) if self.hardware else plan.duration == 0
             if plan is not None and plan.duration > 120:
                 raise ValueError("Plan exceeds 120 s; split into shorter paths")
             name = (
@@ -353,104 +529,53 @@ class Motions:
                 self.history.pop(next(iter(self.history)))
             self._event(kind + " · " + name)
             if self.hardware:
-                self.active["firmware_status"] = "admitting"
-                if wide:
-                    self.active.update(axis=wide.axis, speed_j=wide.speed, acc_j=wide.acceleration)
-                self._dispatch_thread = threading.Thread(
-                    target=self._handoff,
-                    args=(
-                        self.active,
-                        self._generation,
-                        wide.axis if wide else None,
-                        cancel_epoch,
-                    ),
-                    name="m1-single-target",
-                    daemon=True,
-                )
-                self._dispatch_thread.start()
+                if acc_j is not None:
+                    self.active["acc_j"] = acc_j
+                self._dispatch_target(wide, cancel_epoch)
             return copy.deepcopy(self.active)
 
-    def _stream(self, kind, values, frame=None):
-        if self.hardware:
-            raise RuntimeError("Firmware queue does not support periodic position commands")
-        with self._lock:
-            state = self._ready()
-            if self.stream is None:
-                self.transport.select(self.transport.position_controller)
-                self._require()
-                self._command = state["positions"].copy()
-                self._generation += 1
-            self.stream = dict(kind=kind, values=values, frame=frame, time=time.monotonic())
-            return dict(accepted=True, streaming=True)
-
-    def servo_joints(self, positions):
-        return self._stream("servo_joints", m.checked(positions))
-
-    def servo_pose(self, pose):
-        with self._lock:
-            seed = self._ready()["positions"]
-            return self._stream("servo_pose", self.model.ik(pose, seed))
-
-    def servo_twist(self, linear, angular, frame="base"):
-        x, y, z = m.vector(linear, 3)
-        a, b, r = m.vector(angular, 3)
-        if (
-            frame not in ("base", "base_link", "tool", "tcp", "reference")
-            or a
-            or b
-            or self.hardware
-            or math.hypot(x, y, z) > self.parameters.values["motion.linear_speed"] + 1e-9
-            or abs(r) > self.parameters.values["motion.angular_speed"] + 1e-9
-        ):
-            raise ValueError("Expected an allowed, bounded SCARA twist (XYZ and yaw)")
-        return self._stream("servo_twist", [x, y, z, r], frame)
-
-    def _advance_stream(self, now, dt, data):
-        if now - self.stream["time"] >= self.parameters.values["motion.stream_timeout"]:
-            self.stream = None
-            self._generation += 1
-            self.transport.select(None)
-            self._event("实时流已超时，停止推进目标")
-            return
-        goal = self.stream["values"]
-        q = self._command
-        if self.stream["kind"] == "servo_twist":
-            x, y, z, r = m.xyzr(self.model.fk(q))
-            dx, dy, dz, dr = goal
-            frame = self.stream["frame"]
-            angle = (
-                r
-                if frame in ("tcp", "tool")
-                else m.xyzr(self.model.reference)[3]
-                if frame == "reference"
-                else 0.0
-            )
-            c, s = math.cos(angle), math.sin(angle)
-            goal = self.model.ik(
-                m.pose(
-                    x + (c * dx - s * dy) * dt, y + (s * dx + c * dy) * dt, z + dz * dt, r + dr * dt
-                ),
-                q,
-            )
-        delta = np.subtract(goal, q)
-        scale = max(1.0, float(np.max(np.abs(delta) / (self.planner.velocity * dt))))
-        self._command = m.checked((np.asarray(q) + delta / scale).tolist())
-        self.transport.position(self._command)
+    def _dispatch_target(self, move, cancel_epoch):
+        self._require()
+        self._hardware_timeout = 7
+        self.active["firmware_status"] = "admitting"
+        if move:
+            self.active.update(axis=move.axis, speed_j=move.speed, acc_j=move.acceleration)
+            if move.axis == 0:
+                self._hardware_timeout = 2 + point.timeout(
+                    move.start, move.target, move.speed, move.line is not None
+                )
+                self.active.update(
+                    interpolation="MovL" if move.line else "JointMovJ",
+                    duration=self._hardware_timeout,
+                    segment=1,
+                    segments=1,
+                    segment_positions=list(self._goal),
+                    completed=[],
+                )
+        self._dispatch_thread = threading.Thread(
+            target=self._handoff,
+            args=(self.active, self._generation, move.axis if move else None, cancel_epoch),
+            name="m1-single-target",
+            daemon=True,
+        )
+        self._dispatch_thread.start()
 
     def _advance(self, data, now, dt):
-        if self.stream:
-            self._advance_stream(now, dt, data)
+        if self.jog_session:
+            self._advance_jog(now, data)
         if not self.active:
             return
         elapsed = now - self._started
         if self.hardware:
             task = data.get("firmware_motion", {})
-            if elapsed > 7:
+            if elapsed > self._hardware_timeout:
                 raise RuntimeError("Firmware result timeout; verify stop")
             if self._ticket is None:
                 if elapsed > 1.2 and not self.stopping.is_set():
                     raise RuntimeError("Hardware handoff timed out before dispatch")
                 return
+            if self._action is not None and self._action.poll(self.active, elapsed):
+                self._action = None
             if task.get("id") != self._ticket:
                 if now - self._dispatched > 0.5:
                     raise RuntimeError("Firmware motion identity mismatch")
@@ -464,8 +589,22 @@ class Motions:
             self.active["progress"] = float(max(0.0, min(0.99, advance)))
             self.active["firmware_status"] = task["status"]
             if task["status"] == "succeeded":
+                if self._action is not None:
+                    return
+                if self.active["kind"] == "point" and (
+                    data.get("feedback_frozen") or data["feedback_age"] >= 0.12
+                ):
+                    return
                 if not m.near(data["positions"], self._goal):
                     raise RuntimeError("Firmware settled away from the authorized target")
+                if self.active["kind"] == "point":
+                    self.active["completed"] = [
+                        dict(
+                            positions=list(data["positions"]),
+                            speed_j=self.active["speed_j"],
+                            acc_j=self.active["acc_j"],
+                        )
+                    ]
                 self.active["measured_speeds"] = copy.deepcopy(task.get("measured_speeds"))
                 self._finish("succeeded")
             elif task["status"] in ("aborted", "cancelled"):

@@ -38,7 +38,10 @@ finally:
     rclpy.shutdown()
 PY
 bash scripts/test.sh
-integration=(tests/dds_manager.py tests/dds_motion.py tests/dds.py tests/calibration_dds.py)
+integration=(
+    tests/dds_manager.py tests/dds_jtc.py tests/dds_point.py
+    tests/dds_motion.py tests/dds.py tests/calibration_dds.py
+)
 if [[ "$ROBOT_TEST_BROWSER" == 1 ]]; then
     integration+=(tests/dds_dashboard.py tests/browser_faults.py tests/browser_wide.py tests/browser_smoothing.py)
 fi

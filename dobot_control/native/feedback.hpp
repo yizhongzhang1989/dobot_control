@@ -70,7 +70,7 @@ struct Frame {
     Joints positions, velocities, efforts, target, xyzr, payload;
     double scaling;
     std::uint64_t inputs, outputs;
-    int speed, acceleration, user, tool, brake;
+    int speed, acceleration, hand, linear_speed, linear_acceleration, user, tool, brake;
     bool enabled, queue, paused, drag, running, jog, alarm, zero_frames;
 };
 
@@ -117,6 +117,9 @@ inline Frame decode(const Packet &p) {
             field<std::uint64_t>(p, 16),
             p[1016],
             p[1017],
+            p[1008],
+            p[1019],
+            p[1021],
             p[1012],
             p[1013],
             p[1025],

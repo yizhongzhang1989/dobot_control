@@ -12,7 +12,7 @@ struct SpeedWindow {
     std::uint64_t count = 0;
     std::int64_t start, last, max_gap = 0;
     Joints peak{}, filtered{};
-    bool seen = false;
+    bool seen = false, linear = false;
     int speed, acceleration;
 
     SpeedWindow(std::int64_t stamp, Joints q, int v, int a)

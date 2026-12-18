@@ -11,9 +11,25 @@ controllers:
     simulation_url: http://127.0.0.1:8096
     namespace_cli: 'namespace:='
     joint_types: [revolute, revolute, prismatic, revolute]
-    simulation_capabilities: [state, frames, control_lease, enable, disable, stop, movej, movel, movec, trajectory, servo_joints, servo_pose, servo_twist, runtime_settings, calibration, diagnostics]
+    simulation_capabilities: [state, frames, shared_commands, enable, disable, stop, movej, movel, movec, trajectory, runtime_settings, calibration, diagnostics]
     hardware_default_capabilities: [state, frames, settings, diagnostics]
-    hardware_opt_in_capabilities: [control_lease, enable, disable, stop, movej, runtime_settings, calibration]
+    hardware_opt_in_capabilities:
+      - shared_commands
+      - enable
+      - disable
+      - stop
+      - movej
+      - movel
+      - point_motion
+      - joint_endpoint_action
+      - joint_acceleration
+      - tcp_linear
+      - wide_joint
+      - wide_joint_speed
+      - adopt_verified_stop
+      - native_jog
+      - runtime_settings
+      - calibration
     validation:
       simulation: verified
       hardware_feedback: verified

@@ -9,6 +9,14 @@ LIMITS = [(-85, 85, 180), (-130, 130, 180), (5, 245, 1000), (-360, 360, 1000)]
 BOUNDS = [tuple(x * k for x in row) for row, k in zip(LIMITS, SCALE)]
 RATE = (0.4, 0.4, 0.04, 0.6)
 TOL = (0.001, 0.001, 0.0001, 0.0015)
+REST_SPEED = (0.012, 0.012, 0.003, 0.09)
+# Stationary encoder noise, in SI. This must never expand command limits.
+HOLD_NOISE = (math.radians(0.002), math.radians(0.002), 0.000005, math.radians(0.002))
+# Max position variation already required for a stable, measured endpoint.
+REST_RANGE = (0.0003, 0.0003, 0.00005, 0.0005)
+# A brake release is not encoder noise or motion completion. Allow at most
+# one arrival band plus the existing stable-position spread at power change.
+POWER_SHIFT = tuple(a + b for a, b in zip(TOL, REST_RANGE))
 
 
 def vector(x, n=4):
@@ -26,6 +34,46 @@ def checked(q):
     if any(not lo <= v <= hi for v, (lo, hi, _) in zip(q, BOUNDS)):
         raise ValueError("outside M1 Pro command envelope")
     return q
+
+
+def feedback_reference(q, *, margin=TOL):
+    """A reading within normal arrival tolerance of a limit can hold that edge.
+
+    Only the derived reference is bounded. Neither encoder samples used for
+    arrival nor requested command positions go through this conversion.
+    """
+    ref = vector(q)
+    for i, ((lo, hi, _), noise) in enumerate(zip(BOUNDS, margin, strict=True)):
+        if lo - noise <= ref[i] < lo:
+            ref[i] = lo
+        elif hi < ref[i] <= hi + noise:
+            ref[i] = hi
+    return ref
+
+
+def start_positions(state):
+    """Starting reference only. Never apply the power margin to a requested goal."""
+    disabled = state.get("robot_mode") == 4 and state.get("enabled") is False
+    attaching = (
+        state.get("external_power") and state.get("attachable") and state.get("robot_mode") == 5
+    )
+    if disabled or attaching:
+        return feedback_reference(state["positions"], margin=POWER_SHIFT)
+    return state.get("control_positions", state["positions"])
+
+
+def _feedback_error(i, value):
+    unit = "mm" if i == 2 else "°"
+    return ValueError(f"J{i + 1} 反馈位置 {value / SCALE[i]:.6f}{unit} 超出关节限位")
+
+
+def measured(q):
+    """A usable feedback-derived start, never a user-supplied destination."""
+    ref = feedback_reference(q)
+    for i, (v, (lo, hi, _)) in enumerate(zip(ref, BOUNDS)):
+        if not lo <= v <= hi:
+            raise _feedback_error(i, v)
+    return ref
 
 
 def si(values):

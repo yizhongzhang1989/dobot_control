@@ -1,39 +1,90 @@
 <?xml version="1.0"?>
-<!-- Nominal FK / visualization only. No collision, dynamics or payload model.
-     Like the real carriage, J3 lifts both arm links. Wire order remains J1,J2,J3,J4.
-     Zero effort specifies no available effort command. -->
+<!-- SolidWorks visual meshes only; axes and units follow the controller. See docs/model.md. -->
 <robot name="dobot_m1pro">
-  <material name="shell"><color rgba="0.81 0.87 0.91 1"/></material>
-  <material name="accent"><color rgba="0.08 0.39 0.58 1"/></material>
   <link name="base_link">
-    <visual><origin xyz="0 0 0.22"/><geometry><cylinder length="0.44" radius="0.055"/></geometry><material name="accent"/></visual>
+    <visual>
+      <origin xyz="-0.12 0 -0.0250645" />
+      <geometry>
+        <mesh filename="package://dobot_control/meshes/base_link.STL" />
+      </geometry>
+      <material name="base_link_surface">
+        <color rgba="0.84 0.87 0.9 1" />
+      </material>
+    </visual>
   </link>
-  <link name="carriage"/>
+  <link name="carriage">
+    <visual>
+      <origin xyz="-0.123 0 0.0708355" />
+      <geometry>
+        <mesh filename="package://dobot_control/meshes/Link1.STL" />
+      </geometry>
+      <material name="carriage_surface">
+        <color rgba="0.92 0.94 0.96 1" />
+      </material>
+    </visual>
+  </link>
   <joint name="joint3" type="prismatic">
-    <parent link="base_link"/><child link="carriage"/><axis xyz="0 0 1"/>
-    <limit lower="0.005" upper="0.245" velocity="1" effort="0"/>
+    <parent link="base_link" />
+    <child link="carriage" />
+    <axis xyz="0 0 1" />
+    <limit lower="0.005" upper="0.245" velocity="1" effort="0" />
   </joint>
   <link name="upper_arm">
-    <visual><origin xyz="0.1 0 0.11"/><geometry><box size="0.2 0.07 0.055"/></geometry><material name="shell"/></visual>
+    <visual>
+      <origin xyz="0 0 0.08081" />
+      <geometry>
+        <mesh filename="package://dobot_control/meshes/Link2.STL" />
+      </geometry>
+      <material name="upper_arm_surface">
+        <color rgba="0.96 0.97 0.99 1" />
+      </material>
+    </visual>
   </link>
   <joint name="joint1" type="revolute">
-    <parent link="carriage"/><child link="upper_arm"/><axis xyz="0 0 1"/>
-    <limit lower="-1.4835298642" upper="1.4835298642" velocity="3.141592654" effort="0"/>
+    <parent link="carriage" />
+    <child link="upper_arm" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.4835298642" upper="1.4835298642" velocity="3.141592654" effort="0" />
   </joint>
   <link name="forearm">
-    <visual><origin xyz="0.1 0 0.055"/><geometry><box size="0.2 0.055 0.045"/></geometry><material name="shell"/></visual>
+    <visual>
+      <origin xyz="0 0 0.08081" />
+      <geometry>
+        <mesh filename="package://dobot_control/meshes/Link3.STL" />
+      </geometry>
+      <material name="forearm_surface">
+        <color rgba="0.93 0.95 0.98 1" />
+      </material>
+    </visual>
   </link>
   <joint name="joint2" type="revolute">
-    <parent link="upper_arm"/><child link="forearm"/><origin xyz="0.2 0 0"/><axis xyz="0 0 1"/>
-    <limit lower="-2.2689280276" upper="2.2689280276" velocity="3.141592654" effort="0"/>
+    <parent link="upper_arm" />
+    <child link="forearm" />
+    <origin xyz="0.2 0 0" />
+    <axis xyz="0 0 1" />
+    <limit lower="-2.2689280276" upper="2.2689280276" velocity="3.141592654" effort="0" />
   </joint>
   <link name="flange">
-    <visual><origin xyz="0 0 0.035"/><geometry><cylinder length="0.07" radius="0.017"/></geometry><material name="accent"/></visual>
+    <visual>
+      <origin xyz="0 0 0.08081" />
+      <geometry>
+        <mesh filename="package://dobot_control/meshes/Link4.STL" />
+      </geometry>
+      <material name="flange_surface">
+        <color rgba="0.37 0.42 0.48 1" />
+      </material>
+    </visual>
   </link>
   <joint name="joint4" type="revolute">
-    <parent link="forearm"/><child link="flange"/><origin xyz="0.2 0 0"/><axis xyz="0 0 1"/>
-    <limit lower="-6.2831853072" upper="6.2831853072" velocity="17.45329252" effort="0"/>
+    <parent link="forearm" />
+    <child link="flange" />
+    <origin xyz="0.2 0 0" />
+    <axis xyz="0 0 1" />
+    <limit lower="-6.2831853072" upper="6.2831853072" velocity="17.45329252" effort="0" />
   </joint>
-  <link name="tcp"/>
-  <joint name="zero_tool" type="fixed"><parent link="flange"/><child link="tcp"/></joint>
+  <link name="tcp" />
+  <joint name="zero_tool" type="fixed">
+    <parent link="flange" />
+    <child link="tcp" />
+  </joint>
 </robot>

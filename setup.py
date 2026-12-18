@@ -1,3 +1,5 @@
+from glob import glob
+
 from setuptools import Extension, setup
 
 try:
@@ -7,6 +9,9 @@ except ImportError:
     include_dirs = []
 else:
     include_dirs = [get_include()]
+
+mesh_dir = "dobot_control/assets/model/meshes"
+mesh_files = sorted(glob(f"{mesh_dir}/*.STL") + glob(f"{mesh_dir}/*.txt"))
 
 setup(
     name="dobot_control",
@@ -29,10 +34,21 @@ setup(
             extra_link_args=["-pthread"],
         )
     ],
-    package_data={"dobot_control": ["dashboard.html", "web_assets/*", "assets/model/*.urdf"]},
+    package_data={
+        "dobot_control": [
+            "dashboard.html",
+            "web_assets/*.js",
+            "web_assets/*.css",
+            "web_assets/*.txt",
+            "assets/model/*.urdf",
+            "assets/model/meshes/*.STL",
+            "assets/model/meshes/*.txt",
+        ]
+    },
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/dobot_control"]),
         ("share/dobot_control", ["package.xml", "README.md"]),
+        ("share/dobot_control/meshes", mesh_files),
         ("share/dobot_control/urdf", ["dobot_control/assets/model/m1pro.urdf"]),
         ("share/dobot_control/config", ["config/controllers.yaml", "config/ros2_controllers.yaml"]),
         ("share/dobot_control/launch", ["launch/control.launch.py", "launch/dashboard.launch.py"]),

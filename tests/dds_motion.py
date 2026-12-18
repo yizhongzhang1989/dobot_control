@@ -447,14 +447,14 @@ def test_clean_release_then_external_jog_uses_a_new_measured_fine_start(wide_das
     before = list(device.log)
     assert robot.query_state()["command_ready"] and before == device.log
     device.mode = 4
-    device.q[3] = 2.1  # outside the original cumulative range
-    wait(lambda: robot.query_state()["outside_workcell"] and not robot.query_state()["enabled"])
-    with pytest.raises(RuntimeError, match="工作区"):
-        robot.enable()
-    assert before == device.log and not robot.query_state()["recovery_required"]
-
+    device.q[3] = 2.1  # outside the old cumulative window but within model limits
+    wait(lambda: not robot.query_state()["enabled"] and robot.query_state()["positions"][3] > 2.0)
+    assert not robot.query_state()["outside_workcell"] and before == device.log
+    assert robot.enable()["hardware_anchor"] == pytest.approx(device.q)
+    robot.stop()
+    robot.disable()
     device.q[3] = 0.38
-    wait(lambda: not robot.query_state()["outside_workcell"])
+    wait(lambda: abs(robot.query_state()["positions"][3] - 0.38) < 1e-5)
     current = robot.enable()
     assert current["hardware_anchor"] == pytest.approx(device.q)
     assert current["wide_anchor"] == first["wide_anchor"]
@@ -493,7 +493,7 @@ def test_wide_handoff_single_axis_and_cancel(wide_dashboard):
 
     web._request("POST", "enable", {"workspace_confirmed": True})
     for invalid in (
-        payload(1, 0.35),
+        payload(1, 0.65),
         payload(3, 0.2),
         dict(payload(3, 0.16), frames_revision=99),
         dict(payload(4, 1.0), start=[0.1, 0.6, 0.12, 0.2]),
@@ -589,7 +589,7 @@ def test_installed_workspace_moves_across_original_anchor(tmp_path):
                     )
 
                 with pytest.raises(RuntimeError):
-                    send(1, 0.45)  # horizontal clearance
+                    send(1, 0.65)  # larger than a single jog step
                 with pytest.raises(RuntimeError):
                     send(3, 0.155, 1)  # too far at this ratio
                 with pytest.raises(RuntimeError):
@@ -600,8 +600,8 @@ def test_installed_workspace_moves_across_original_anchor(tmp_path):
                     )
                 assert not any(port == 30003 for port, _ in device.log)
                 for axis, value in [
+                    (1, 0.45),  # explicitly permitted at 100 mm
                     (3, 0.155),
-                    (1, 0.45),
                     (1, 0.8),
                     (2, 0.9),
                     (4, 1.55),

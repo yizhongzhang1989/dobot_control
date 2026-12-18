@@ -1,0 +1,844 @@
+"""Exercise PTP through a real manager with the wire fixture on 127.0.0.1 only."""
+
+import os
+import time
+
+import pytest
+
+from dobot_control import model as m
+from loopback import wait
+
+browser_only = pytest.mark.skipif(
+    os.getenv("ROBOT_TEST_BROWSER") != "1", reason="Chromium not requested"
+)
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_joint_speed_feedback_is_telemetry_not_a_motion_limit(wide_dashboard):
+    device, robot, web = wide_dashboard
+    robot.enable()
+    q = [0.15, 0.8, 0.1, 0.2]
+
+    def preview(target):
+        return web._request("POST", "point-preview", dict(positions=target, speed_j=100, acc_j=100))
+
+    try:
+        device.freeze = True
+        time.sleep(0.23)
+        assert robot.query_state()["feedback_frozen"]
+        assert not preview(q)["motion_authorized"]
+        assert not any(port == 30003 for port, _ in device.log)
+        device.freeze = False
+        wait(lambda: not robot.query_state()["feedback_frozen"])
+        review = preview(q)
+        task = robot.submit_point(review)["motion"]
+        wait(lambda: device.mode == 7)
+        with pytest.raises(RuntimeError, match="当前运动尚未结束"):
+            robot.preview_point(positions=q, speed_j=100)
+        # Field incident: J2 at SpeedJ=100 exceeded the old 183.44°/s
+        # software threshold while the controller acknowledged the move.
+        device.velocity_samples = [[0, 185.33, 0, 0], [0, 184.01, 0, 0]] * 10
+        wait(lambda: robot.query_state()["velocities"][1] > 3.2)
+        arrivals(device, robot, task, review)
+        peak = robot.motion(task["id"])["measured_speeds"]["peak_si"]
+        assert m.native(peak)[1] == pytest.approx(185.33)
+        goal = [0.1, 0.6, 0.1, 0.2]
+        review = preview(goal)
+        device.velocity_samples = [[0, -190, 0, 0]] * 20
+        second = robot.submit_point(review)["motion"]
+        wait(lambda: device.mode == 7)
+        wait(lambda: robot.query_state()["velocities"][1] < -3.2)
+        arrivals(device, robot, second, review)
+        peak = robot.motion(second["id"])["measured_speeds"]["peak_si"]
+        assert m.native(peak)[1] == pytest.approx(190)
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 2
+        assert not any(cmd == "ResetRobot()" for _, cmd in device.log)
+        state = robot.query_state()
+        assert state["command_ready"] and not state["errors"] and not state["recovery_required"]
+    finally:
+        device.freeze = False
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+@browser_only
+def test_faulted_slider_preserves_driver_error_without_review(wide_dashboard):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            posts = []
+            page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+            page.goto(web.url)
+            page.wait_for_selector("#point-j1-range")
+            review = robot.preview_point(positions=[0.15, 0.8, 0.1, 0.2], speed_j=100, acc_j=100)
+            robot.submit_point(review)
+            wait(lambda: device.mode == 7)
+            device.dashboard_override["GetErrorID()"] = "[[69],[],[],[],[],[]]"
+            device.reject_stop = True
+            device.alarm_enabled = True
+            device.mode = 9
+            page.wait_for_function(
+                "()=>document.querySelector('#warning').textContent.includes('J3+')"
+            )
+            page.locator("#point-j1-range").press("ArrowRight")
+            page.wait_for_timeout(150)
+            assert not posts
+            assert page.locator("#point-preview").is_disabled()
+            assert "69" in page.locator("#warning").inner_text()
+            assert not robot.query_state()["command_ready"]
+            device.reject_stop = False
+            device.mode = 5
+            wait(lambda: robot.query_state()["robot_mode"] == 5)
+            page.locator("#stop").click()
+            page.wait_for_function("()=>!document.querySelector('#point-preview').disabled")
+            assert not robot.query_state()["errors"]
+            assert len([c for _, c in device.log if c.startswith("JointMovJ(")]) == 1
+        finally:
+            device.reject_stop = False
+            browser.close()
+            robot.disable()
+
+
+def arrivals(device, robot, task, review):
+    assert len(review["segments"]) == 1
+    assert task["positions"] == pytest.approx(review["positions"])
+    wait(lambda: device.mode == 7, timeout=4)
+    cmd = next(cmd for _, cmd in reversed(device.log) if cmd.startswith(("JointMovJ(", "MovL(")))
+    args = [float(x) for x in cmd.split("(")[1].split(",")[:4]]
+    if review["interpolation"] == "MovL":
+        assert task["controller"] == "forward_position_controller"
+        assert cmd.startswith("MovL(") and f"User=0,Tool=0,SpeedL={review['speed_j']}," in cmd
+        wire = m.ik(
+            m.pose(args[0] / 1000, args[1] / 1000, args[2] / 1000, args[3] * m.SCALE[0]),
+            device.q,
+        )
+    else:
+        assert task["controller"] == "joint_trajectory_controller"
+        assert cmd.startswith("JointMovJ(")
+        assert f"SpeedJ={review['speed_j']},AccJ={review['acc_j']}," in cmd
+        wire = m.si(args)
+    assert wire == pytest.approx(review["positions"], abs=1e-7)
+    device.q = wire
+    device.mode = 5
+    result = robot.wait_result(task, timeout=2)
+    assert result["status"] == "succeeded", result
+    if review["interpolation"] == "JointMovJ":
+        assert result["motion"]["jtc_status"] == "succeeded"
+        assert len(result["motion"]["jtc_goal_id"]) == 32
+    assert len(result["motion"]["completed"]) == 1
+    assert result["motion"]["positions"] == pytest.approx(device.q, abs=1e-7)
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+@browser_only
+def test_disable_during_browser_point_stops_once_without_waiting_for_arrival(wide_dashboard):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.goto(web.url)
+            page.locator("#point-j3").fill("145")
+            page.locator("#point-preview").click()
+            with page.expect_response("**/api/movej") as reply:
+                page.locator("#point-execute").click()
+            task = reply.value.json()
+            wait(lambda: device.mode == 7)
+            with page.expect_response("**/api/disable") as result:
+                page.locator("#disable").click()
+            assert result.value.ok, result.value.text()
+            page.wait_for_function(
+                "()=>document.querySelector('#result').textContent.includes('已失能')"
+            )
+            assert robot.motion(task["id"])["status"] == "cancelled"
+            assert not robot.query_state()["enabled"]
+            assert [cmd for _, cmd in device.log if cmd in ("ResetRobot()", "DisableRobot()")] == [
+                "ResetRobot()",
+                "DisableRobot()",
+            ]
+            assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
+        finally:
+            browser.close()
+            if robot.query_state()["enabled"]:
+                robot.stop()
+                robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+@pytest.mark.parametrize("outcome", ["off", "rejected", "alarm_remains"])
+@browser_only
+def test_disable_after_enable_limit_alarm(wide_dashboard, outcome):
+    """Mode 9 has priority over the drive bit. Never imply alarm clearance."""
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    device.q = m.si([-84.9986, 129.989, 4.989624, 28.112])
+    device.alarm_on_enable = True
+    device.reject_disable = outcome == "rejected"
+    device.keep_alarm_on_disable = outcome == "alarm_remains"
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    with pytest.raises(RuntimeError):
+        robot.enable()
+    device.dashboard_override["GetErrorID()"] = "[[69],[],[],[],[],[]]"
+    wait(
+        lambda: (robot.query_state().get("controller_alarm") or {}).get("groups")
+        == [[69], [], [], [], [], []]
+    )
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(5500)
+            page.goto(web.url)
+            page.wait_for_function(
+                "()=>document.querySelector('#warning').textContent.includes('J3+')"
+            )
+            assert "69" in page.locator("#warning").inner_text()
+            assert page.locator("#enable").is_hidden()
+            if outcome == "rejected":
+                device.reject_stop = True
+                with page.expect_response("**/api/stop") as stop:
+                    page.locator("#stop").click()
+                assert not stop.value.ok and "ResetRobot rejected" in stop.value.text()
+                assert sum(cmd == "ResetRobot()" for _, cmd in device.log) == 1
+                device.reject_stop = False
+            with page.expect_response("**/api/disable") as res:
+                page.locator("#disable").click()
+            assert res.value.ok == (outcome != "rejected"), res.value.text()
+            if outcome == "rejected":
+                page.wait_for_function(
+                    "()=>document.querySelector('#result').textContent.includes('拒绝失能')"
+                )
+                assert page.locator("#disable").is_enabled()
+            else:
+                page.wait_for_function("()=>document.querySelector('#disable').hidden")
+            state = robot.query_state()
+            assert state["enabled"] == (outcome == "rejected")
+            assert not state["command_ready"]
+            assert bool(state["errors"]) == (outcome != "off")
+            assert sum(cmd == "DisableRobot()" for _, cmd in device.log) == 1
+            assert not any(
+                p == 30003 or cmd in ("ClearError()", "Continue()") for p, cmd in device.log
+            )
+        finally:
+            browser.close()
+            device.dashboard_override.clear()
+            device.mode = 4
+            wait(lambda: robot.query_state()["robot_mode"] == 4)
+            if robot.query_state()["recovery_required"]:
+                robot.stop()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+@browser_only
+def test_dashboard_can_enable_from_released_lower_limit(wide_dashboard):
+    """Real M1 disable offset: the brake drops Z and the wrist relaxes."""
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    released = m.si([-84.9986, 129.989, 4.989624, 28.112])
+    device.q = released.copy()
+    wait(lambda: m.near(robot.query_state()["positions"], released))
+    state = robot.query_state()
+    assert not state["outside_workcell"] and not state["outside_command_limits"]
+    assert state["positions"] == pytest.approx(released)
+    assert state["wide_joint"]["held"][2] == 0.005
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.goto(web.url)
+            page.locator("#joint-wide").click()
+            assert page.locator("#wide-target").input_value() == "5"
+            assert page.locator("#wide-slider").get_attribute("min") == "5"
+            page.locator("#joint-point").click()
+            page.locator("#enable").click()
+            page.locator("#confirm-workspace").check()
+            page.locator("#confirm-enable").click()
+            page.wait_for_function(
+                "()=>document.querySelector('#command-state').textContent==='可发送运动指令'"
+            )
+            assert sum(cmd == "EnableRobot()" for _, cmd in device.log) == 1
+            assert not any(port == 30003 for port, _ in device.log)
+            assert robot.query_state()["positions"] == pytest.approx(released)
+            with pytest.raises(RuntimeError):
+                robot.preview_point(positions=released, speed_j=5)
+            goal = released.copy()
+            goal[2] = 0.01
+            review = robot.preview_point(positions=goal, speed_j=5)
+            task = robot.submit_point(review)["motion"]
+            arrivals(device, robot, task, review)
+            assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
+        finally:
+            browser.close()
+            if robot.query_state()["enabled"]:
+                robot.stop()
+                robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_power_gates_agree_for_invalid_feedback_and_existing_drive(wide_dashboard):
+    device, robot, web = wide_dashboard
+    device.q = m.si([0, 45, 4.5, 0])
+    wait(lambda: bool(robot.query_state()["outside_command_limits"]))
+    with pytest.raises(RuntimeError, match="J3"):
+        robot.enable()
+    assert not device.log
+    device.q = m.si([0, 45, 245.011, 360.10])
+    device.speed_scaling = 70
+    wait(lambda: bool(robot.query_state()["enable_issue"]))
+    with pytest.raises(RuntimeError, match="倍率"):
+        robot.enable()
+    assert not robot.query_state()["recovery_required"] and not device.log
+    device.speed_scaling = 100
+    device.mode = 5
+    wait(lambda: robot.query_state()["attach_pending"])
+    try:
+        goal = m.si([0, 45, 240, 358])
+        review = robot.preview_point(positions=goal, speed_j=5)
+        task = robot.submit_point(review)["motion"]
+        arrivals(device, robot, task, review)
+        assert not any(cmd == "EnableRobot()" for _, cmd in device.log)
+    finally:
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_limit_noise_during_arrival_stop_and_reverse(wide_dashboard):
+    device, robot, web = wide_dashboard
+    edge = m.si([-85, -91.037, 5, 19.71])
+    noisy = m.si([-85.000012207, -91.037, 4.999542236, 19.71])
+    inward = m.si([-83, -91.037, 8, 19.71])
+    device.q = noisy.copy()
+    device.mode = 5
+    wait(lambda: robot.query_state()["attach_pending"])
+    try:
+        s = web.state()
+        assert not s["outside_workcell"] and not s["outside_command_limits"]
+        assert s["positions"] == pytest.approx(noisy, abs=1e-10)
+        assert s["wide_joint"]["held"] == pytest.approx(edge)
+        with pytest.raises(RuntimeError, match="command envelope"):
+            robot.preview_point(positions=noisy, speed_j=5)
+        assert not device.log
+        # Attach from the noisy limit, then return to an exact boundary.
+        review = robot.preview_point(positions=inward, speed_j=5)
+        task = robot.submit_point(review)["motion"]
+        arrivals(device, robot, task, review)
+        review = robot.preview_point(positions=edge, speed_j=5)
+        task = robot.submit_point(review)["motion"]
+        wait(lambda: device.mode == 7)
+        device.q = noisy.copy()
+        device.mode = 5
+        result = robot.wait_result(task, timeout=3)
+        assert result["status"] == "succeeded", result
+        assert robot.query_state()["positions"] == pytest.approx(noisy, abs=1e-10)
+        web.stop()
+        s = robot.query_state()
+        assert not s["errors"] and not s["recovery_required"] and not s["stop_unconfirmed"]
+        assert not s["command_ready"] and s["stop_latched"]
+        assert robot.enable()["command_ready"]
+        review = robot.preview_point(positions=inward, speed_j=5)
+        arrivals(device, robot, robot.submit_point(review)["motion"], review)
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 3
+    finally:
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_wrist_limit_persistent_encoder_offset_and_reverse(wide_dashboard, sign):
+    device, robot, web = wide_dashboard
+    start = m.si([83, -126, 10, sign * 350])
+    goal = m.si([85, -130, 9.15, sign * 360])
+    device.q = start
+    wait(lambda: m.near(robot.query_state()["positions"], start))
+    robot.enable()
+    try:
+        review = robot.preview_point(positions=goal, speed_j=100, acc_j=100)
+        task = robot.submit_point(review)["motion"]
+        wait(lambda: device.mode == 7)
+        device.target_override = goal
+        device.q = m.si([85.000012, -130.000012, 9.15, sign * 360.00244140625])
+        time.sleep(0.18)
+        assert robot.motion(task["id"])["status"] == "running"
+        device.mode = 5
+        result = robot.wait_result(task, timeout=3)
+        assert result["status"] == "succeeded", result
+        state = robot.query_state()
+        assert not state["errors"] and not state["outside_command_limits"]
+        assert state["positions"] == pytest.approx(device.q)
+        assert state["control_positions"] == pytest.approx(goal)
+        assert state["wide_joint"]["held"] == pytest.approx(goal)
+        assert state["command_ready"] and not state["recovery_required"]
+        with pytest.raises(RuntimeError, match="command envelope"):
+            robot.preview_point(positions=device.q, speed_j=10)
+        reverse = robot.preview_point(positions=start, speed_j=10)
+        back = robot.submit_point(reverse)["motion"]
+        wait(lambda: device.mode == 7)
+        device.target_override = None
+        arrivals(device, robot, back, reverse)
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 2
+        assert not any(cmd == "ResetRobot()" for _, cmd in device.log)
+        web.stop()
+        assert not robot.query_state()["stop_unconfirmed"]
+    finally:
+        device.target_override = None
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_upper_layer_goal_reaches_driver_once_without_body_screening(wide_dashboard):
+    device, robot, web = wide_dashboard
+    # The old independent-axis rectangle crossed a nominal mast envelope.
+    # The real arm is never contacted; compare the single loopback wire endpoint.
+    device.q = m.si([85, -130, 222.867, 28])
+    goal = m.si([0, 130, 150, 28])
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    robot.enable()
+    try:
+        preview = robot.preview_joint_path([goal])
+        assert not preview["collision_checked"] and not preview["motion_authorized"]
+        assert "clear" not in preview and "pair" not in preview["segments"][0]
+        assert robot.info()["self_collision_check"] is False
+        review = web._request("POST", "point-preview", dict(positions=goal, speed_j=5))
+        assert not review["collision_checked"] and review["positions"] == pytest.approx(goal)
+        assert not any(port == 30003 for port, _ in device.log)
+        task = robot.submit_point(review)["motion"]
+        arrivals(device, robot, task, review)
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
+    finally:
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_low_and_extended_targets_reach_firmware_once_and_stop_cancels_current_move(wide_dashboard):
+    device, robot, web = wide_dashboard
+    assert "tcp_linear" in robot.info()["capabilities"]
+    assert not device.log
+    robot.enable()
+    try:
+        with pytest.raises(RuntimeError):
+            robot.preview_point(positions=m.si([86, 35, 60, 0]), speed_j=10)
+        assert not any(p == 30003 for p, _ in device.log)
+        # Exercise the firmware guard as well as preview. Start and end below
+        # the former transfer height, outside the old J1, J3 and J4 limits.
+        q = m.si([80, 35, 60, 345])
+        near = m.si([81, 35, 58, 346])
+        center = m.si([0, 35, 215, 0])
+        elbow = m.si([0, 120, 215, 0])
+        for request, target, command in [
+            (dict(positions=q), q, "JointMovJ"),
+            (dict(pose=m.fk(near)), near, "MovL"),
+            (dict(positions=center), center, "JointMovJ"),
+            (dict(positions=elbow), elbow, "JointMovJ"),
+        ]:
+            before = len(device.log)
+            review = robot.preview_point(**request, speed_j=100 if command == "JointMovJ" else 20)
+            assert review["speed_j"] == (100 if command == "JointMovJ" else 5)
+            assert not review["motion_authorized"] and review["positions"] == pytest.approx(target)
+            receipt = robot.submit_point(review)
+            assert receipt["status"] == "accepted", receipt
+            arrivals(device, robot, receipt["motion"], review)
+            assert robot.submit_point(review)["status"] == "rejected"
+            cmds = [
+                cmd for _, cmd in device.log[before:] if cmd.startswith(("JointMovJ(", "MovL("))
+            ]
+            assert len(cmds) == 1 and cmds[0].startswith(command + "(")
+            assert not robot.query_state()["errors"]
+        later = robot.preview_point(positions=m.si([0, 110, 105, 0]), speed_j=10)
+        task = robot.submit_point(later)["motion"]
+        wait(lambda: device.mode == 7)
+        web.stop()
+        time.sleep(0.35)
+        assert robot.motion(task["id"])["status"] == "cancelled"
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 4
+    finally:
+        robot.stop()
+        robot.disable()
+
+
+@browser_only
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_point_dashboard_uses_same_approved_endpoints(wide_dashboard, tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    device.q[2] = 0.16
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.set_default_timeout(6500)
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(web.url)
+            page.wait_for_selector("#arm[data-rendered=true]")
+            page.locator("#joint-point").click()
+            assert page.locator("#point-joints input[type=range]").evaluate_all(
+                "els=>els.map(e=>[+e.min,+e.max])"
+            ) == [[-85, 85], [-130, 130], [5, 245], [-360, 360]]
+            page.locator("#point-j1").fill("85")
+            assert page.locator("#point-j1-range").input_value() == "85"
+            with page.expect_response("**/api/point-preview") as edge:
+                page.locator("#point-preview").click()
+            assert edge.value.ok and len(edge.value.json()["segments"]) == 1
+            assert not any(port == 30003 for port, _ in device.log)
+            page.locator("#point-j1").fill("-32")
+            page.locator("#point-j2").fill("65")
+            page.locator("#point-j3").fill("150")
+            page.locator("#point-j4").fill("80")
+
+            def preview(selector):
+                with page.expect_response("**/api/point-preview") as reply:
+                    page.locator(selector).click()
+                assert reply.value.ok, reply.value.text()
+                return reply.value.json()
+
+            def execute(selector, review):
+                operation = "movel" if review["interpolation"] == "MovL" else "movej"
+                with page.expect_response("**/api/" + operation) as reply:
+                    page.locator(selector).click()
+                assert reply.value.ok, reply.value.text()
+                arrivals(device, robot, reply.value.json(), review)
+                page.wait_for_function(
+                    "()=>document.querySelector('#result').textContent.includes('已到位')"
+                )
+
+            page.locator("#point-j3").fill("65")
+            first = preview("#point-preview")
+            assert len(first["segments"]) == 1 and first["segments"][0]["label"] == "直达"
+            assert first["acc_j"] == 3
+            page.locator("#point-acc").press("End")
+            assert page.locator("#point-execute").is_disabled()
+            page.locator("#point-j1").fill("-33")
+            assert page.locator("#point-execute").is_disabled()
+            speed = page.locator("#point-speed")
+            assert speed.input_value() == "10" and speed.get_attribute("max") == "100"
+            assert page.locator("#tcp-speed").get_attribute("max") == "20"
+            speed.press("End")
+            second = preview("#point-preview")
+            assert second["speed_j"] == second["acc_j"] == 100
+            assert "加速度 100%" in page.locator("#point-summary").inner_text()
+            page.wait_for_function("()=>!document.querySelector('#point-execute').disabled")
+            assert not any(port == 30003 for port, _ in device.log)
+            page.screenshot(path=str(tmp_path / "joint.png"))
+            execute("#point-execute", second)
+            assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
+            assert m.native(device.q) == pytest.approx([-33, 65, 65, 80], abs=1e-5)
+            page.locator("[data-motion=tcp]").click()
+            page.locator("#copy-pose").click()
+            page.locator("#cart-range-0").evaluate("""el=>{
+                el.value = Number(el.value) + 1;
+                el.dispatchEvent(new Event('input',{bubbles:true}));
+            }""")
+            assert float(page.locator("#cart-target-0").input_value()) == pytest.approx(
+                m.fk(device.q)["position"][0] * 1000 + 1, abs=0.001
+            )
+            page.locator("#copy-pose").click()
+            page.get_by_role("button", name="X +", exact=True).click()
+            before = m.xyzr(m.fk(device.q))
+            tcp = preview("#cart-preview")
+            assert tcp["tcp_pose"]["position"][0] == pytest.approx(before[0] + 0.005, abs=2e-6)
+            page.wait_for_function("()=>!document.querySelector('#execute-cart').disabled")
+            page.screenshot(path=str(tmp_path / "tcp.png"))
+            execute("#execute-cart", tcp)
+            assert sum(cmd.startswith("MovL(") for _, cmd in device.log) == 1
+            after = m.xyzr(m.fk(device.q))
+            assert after == pytest.approx([before[0] + 0.005, *before[1:]], abs=2e-6)
+            assert not errors
+        finally:
+            browser.close()
+            robot.stop()
+            robot.disable()
+
+
+def test_single_axis_launch_does_not_allow_point_motion(wide_dashboard):
+    device, robot, web = wide_dashboard
+    assert "point_motion" not in robot.info()["capabilities"]
+    with pytest.raises(RuntimeError):
+        robot.preview_point(positions=[0.2, 0.75, 0.15, 0.1], speed_j=10)
+    with pytest.raises(RuntimeError):
+        web._request("POST", "movej", {"point_id": "invalid"})
+    assert not device.log
+
+
+@browser_only
+@pytest.mark.parametrize("wide_dashboard", ["jog"], indirect=True)
+def test_jog_records_peak_and_stops_on_release(wide_dashboard):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    device.q = m.si([-15.45, 90.97, 168.57, -35.73])
+    device.speed_delay = 0.035
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        page = browser.new_page(viewport={"width": 1440, "height": 980})
+        page.set_default_timeout(6000)
+        try:
+            page.goto(web.url)
+            page.locator("#joint-fine").click()
+            page.locator("#jog-mode").select_option("hold")
+            page.locator("#minus-0").hover()
+            page.mouse.down()
+            wait(lambda: device.mode == 11)
+            assert device.speed_scaling == 1
+            device.jog_velocity = [-12.0, 0.0, 0.0, 0.0]
+            wait(lambda: robot.query_state()["firmware_motion"].get("peak_si", [0])[0] > 0.2)
+            assert device.mode == 11
+            page.mouse.up()
+            # The drive reaches idle before the 30004 feed confirms the
+            # restored factor. command_ready can also be true during a jog.
+            wait(lambda: not robot.query_state()["streaming"] and device.mode == 5)
+            state = robot.query_state()
+            assert state["firmware_motion"]["stop_confirmed"]
+            assert state["firmware_motion"]["factor_restored"]
+            assert state["command_ready"] and not state["errors"]
+            assert device.speed_scaling == 100
+            page.locator("#disable").click()
+            wait(lambda: not robot.query_state()["enabled"], timeout=5)
+            wait(lambda: not robot.query_state()["errors"])
+            assert not robot.query_state()["recovery_required"]
+            assert sum(v == "MoveJog(J1-)" for _, v in device.log) == 1
+            assert sum(v == "MoveJog()" for _, v in device.log) == 1
+            assert robot.enable()["command_ready"]
+        finally:
+            browser.close()
+            robot.stop()
+            robot.disable()
+
+
+@browser_only
+@pytest.mark.parametrize("wide_dashboard", ["jog"], indirect=True)
+def test_native_jog_browser(wide_dashboard, tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    device.q = m.si([-25, 80, 160, 20])
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    assert "native_jog" in robot.info()["capabilities"]
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        page = browser.new_page(viewport={"width": 1440, "height": 980})
+        page.set_default_timeout(5500)
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        try:
+            page.goto(web.url)
+            page.locator("#joint-fine").click()
+            page.locator("#jog-mode").select_option("hold")
+
+            def commands():
+                return [v for _, v in device.log if v.startswith("MoveJog(")]
+
+            def press(selector):
+                button = page.locator(selector)
+                button.scroll_into_view_if_needed()
+                button.hover()
+                page.mouse.down()
+                try:
+                    wait(lambda: device.mode == 11)
+                except AssertionError:
+                    pytest.fail(str((page.locator("#result").inner_text(), errors, commands())))
+                page.wait_for_timeout(220)
+                assert device.mode == 11
+                assert device.speed_scaling == 1
+
+            def stopped():
+                wait(lambda: not robot.query_state()["streaming"] and device.mode == 5)
+                s = robot.query_state()
+                assert s["command_ready"] and not s["errors"]
+                assert s["firmware_motion"]["stop_acknowledged"]
+                assert s["firmware_motion"]["stop_confirmed"]
+                assert s["firmware_motion"]["jog_seen"]
+                assert s["firmware_motion"]["factor_restored"] and device.speed_scaling == 100
+                assert not s["firmware_motion"]["stopping"]
+
+            # A tap that ends before the begin handshake cannot start later.
+            page.locator("#plus").click()
+            page.wait_for_timeout(500)
+            assert not commands() and not robot.query_state()["streaming"]
+            press("#plus")
+            page.mouse.up()
+            stopped()
+            assert commands() == ["MoveJog(J3+)", "MoveJog()"]
+            page.locator('[data-motion="tcp"]').click()
+            press("#twists button:nth-of-type(2) >> nth=0")
+            page.evaluate("window.dispatchEvent(new Event('blur'))")
+            stopped()
+            page.mouse.up()
+            assert commands()[2:] == ["MoveJog(X+,CoordType=0,User=0,Tool=0)", "MoveJog()"]
+            press("#twists button:nth-of-type(1) >> nth=1")
+            page.close()
+            stopped()
+            assert commands()[4:] == ["MoveJog(Y-,CoordType=0,User=0,Tool=0)", "MoveJog()"]
+            assert not errors
+            assert not any(v.startswith(("JointMovJ(", "MovL(")) for _, v in device.log)
+        finally:
+            browser.close()
+            robot.stop()
+            robot.disable()
+
+
+@browser_only
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_drag_only_previews_and_servo_calls_are_rejected(wide_dashboard, tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    device.q[2] = 0.15
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        page = browser.new_page(viewport={"width": 1440, "height": 980})
+        page.set_default_timeout(5500)
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(web.url)
+        page.wait_for_selector("#arm[data-rendered=true]")
+
+        def drag(selector, dx, dy):
+            box = page.locator(selector).bounding_box()
+            x = box["x"] + box["width"] / 2
+            y = box["y"] + box["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + dx, y + dy, steps=5)
+
+        def commands():
+            return [cmd for port, cmd in device.log if port == 30003 and cmd != "Sync()"]
+
+        try:
+            page.click("#joint-point")
+            drag("#point-j3-range", 12, 0)
+            page.mouse.up()
+            page.wait_for_selector("#point-summary strong")
+            assert not commands() and page.locator("#point-execute").is_enabled()
+            page.click("[data-motion=tcp]")
+            drag("[data-axis=Z] circle", 0, -6)
+            page.mouse.up()
+            page.wait_for_selector("#tcp-summary strong")
+            assert not commands() and "MovL" in page.inner_text("#tcp-summary")
+            page.screenshot(path=str(tmp_path / "tcp-draft.png"))
+            assert not page.locator("#drag-follow, #drag-live, #follow-hold").count()
+            assert not {
+                "servo_joints",
+                "servo_pose",
+                "servo_twist",
+                "drag_stream",
+                "joint_follow",
+            }.intersection(robot.info()["capabilities"])
+            for op in ("servo_joints", "servo_pose", "servo_twist"):
+                with pytest.raises(RuntimeError, match="UNSUPPORTED_CAPABILITY"):
+                    robot._rpc(op, {})
+            assert not commands() and not errors
+            assert not robot.query_state()["streaming"]
+        finally:
+            browser.close()
+            robot.stop()
+            robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_long_direct_moves_have_no_intermediate_firmware_endpoint(wide_dashboard):
+    device, robot, _ = wide_dashboard
+    device.q = m.si([-60, 60, 150, 0])
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    robot.enable()
+    try:
+        target = m.si([30, 60, 150, -90])
+        for request, name in [
+            (dict(pose=m.fk(target)), "MovL"),
+            (dict(positions=m.si([-60, 60, 150, 0])), "JointMovJ"),
+        ]:
+            review = robot.preview_point(**request, speed_j=10)
+            assert len(review["segments"]) == 1 and review["interpolation"] == name
+            before = len(device.log)
+            receipt = robot.submit_point(review)
+            assert receipt["status"] == "accepted", receipt
+            wait(lambda: device.mode == 7)
+            if name == "MovL":
+                for q in review["path"][1:-1:8]:
+                    device.q = list(q)
+                    time.sleep(0.04)
+                assert device.mode == 7
+            arrivals(device, robot, receipt["motion"], review)
+            commands = [
+                cmd for port, cmd in device.log[before:] if port == 30003 and cmd != "Sync()"
+            ]
+            assert len(commands) == 1 and commands[0].startswith(name + "(")
+            if name == "MovL":
+                assert robot.motion(receipt["motion"]["id"])["measured_speeds"]["speed_l"] == 10
+    finally:
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_point_review_is_one_use_and_bound_to_robot_start(wide_dashboard):
+    device, robot, web = wide_dashboard
+    disabled = robot.preview_point(positions=[0.1, 0.6, 0.15, 0.2], speed_j=8)
+    robot.enable()
+    try:
+        assert robot.submit_point(disabled)["status"] == "rejected"
+        q = [0.1, 0.6, 0.14, 0.2]
+        stale = robot.preview_point(positions=q, speed_j=10)
+        device.q[2] += 0.0004
+        wait(lambda: robot.query_state()["positions"][2] > 0.1002)
+        assert robot.submit_point(stale)["status"] == "rejected"
+        device.q[2] = 0.1
+        wait(lambda: robot.query_state()["positions"][2] < 0.1002)
+        assert robot.submit_point(stale)["status"] == "rejected"
+        # A review cannot be reused through the other interpolation endpoint.
+        for args, route in [(dict(positions=q), "movel"), (dict(pose=m.fk(q)), "movej")]:
+            review = robot.preview_point(**args, speed_j=10)
+            with pytest.raises(RuntimeError):
+                web._request("POST", route, {"point_id": review["plan_id"]})
+            assert robot.submit_point(review)["status"] == "rejected"
+        with pytest.raises(RuntimeError):
+            web._request("POST", "movej", dict(point_id=stale["plan_id"], positions=q))
+        assert not any(port == 30003 for port, _ in device.log)
+    finally:
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_nominal_profile_keeps_low_speed_jog_and_rejects_unreviewed_moves(wide_dashboard):
+    device, robot, web = wide_dashboard
+    robot.enable()
+    try:
+        q = device.q.copy()
+        q[0] += m.SCALE[0]
+        task = robot.movej(q)
+        wait(lambda: device.mode == 7)
+        device.q = q.copy()
+        device.mode = 5
+        assert robot.wait(task, timeout=4)["status"] == "succeeded"
+        q[0] += 3 * m.SCALE[0]
+        with pytest.raises(RuntimeError):
+            robot.movej(q)
+        assert sum(cmd.startswith("JointMovJ") for _, cmd in device.log) == 1
+    finally:
+        robot.stop()
+        web.disable()

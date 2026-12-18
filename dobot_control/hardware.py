@@ -9,8 +9,8 @@ import socket
 import threading
 import time
 
-from . import protocol, wide
-from .model import near, checked
+from . import model as m, protocol, wide
+from .model import near, measured
 from ._native import FeedbackClock, Receiver, SpeedWindow, STALE, FREEZE_LIMIT, IdentityError
 from .protocol import compatible, idle
 
@@ -58,6 +58,12 @@ class Hardware:
         self.connection_lost = False
         self.generation = 0
         self.takeovers = 0
+        self.local_jog = False
+        self._alarm_thread = None
+        self._alarm_query_at = 0.0
+        self._alarm_source = None
+        self.alarm = None
+        self.power_hold = None
         self.clock = FeedbackClock()
         self.last_issue = None
         self.stroke = stroke
@@ -96,6 +102,10 @@ class Hardware:
                 window, repeats = self._meter_receiver.finish_meter()
                 if window is not None:
                     self._motion_speeds.snapshot = window.snapshot(repeats)
+                    if window.linear:
+                        stats = self._motion_speeds.snapshot
+                        stats["speed_l"] = stats.pop("speed_j")
+                        stats["acc_l"] = stats.pop("acc_j")
             self._motion_speeds = None
             self._meter_receiver = None
         else:
@@ -131,6 +141,94 @@ class Hardware:
             finally:
                 os.close(directory)
 
+    def capture_power_hold(self, sample):
+        """Pin a verified power-on offset only on axes actually resting beyond a limit."""
+        q = sample["positions"]
+        ref = m.checked(m.feedback_reference(q, margin=m.POWER_SHIFT))
+        source = sample["feedback_generation"], sample["takeover_generation"]
+        edges = tuple(v if v != clamped else None for v, clamped in zip(q, ref))
+        self.power_hold = (source, edges) if any(v is not None for v in edges) else None
+        return ref
+
+    def power_position(self, sample, values):
+        """Only the original side and offset are eligible, never a new excursion."""
+        hold = self.power_hold
+        if (
+            hold is None
+            or not sample["enabled"]
+            or hold[0] != (sample["feedback_generation"], sample["takeover_generation"])
+        ):
+            return values
+        result = list(values)
+        for i, origin in enumerate(hold[1]):
+            if origin is None:
+                continue
+            lo, hi, _ = m.BOUNDS[i]
+            if (
+                origin < lo
+                and max(origin - m.HOLD_NOISE[i], lo - m.POWER_SHIFT[i]) <= values[i] < lo
+            ):
+                result[i] = lo
+            elif origin > hi and hi < values[i] <= min(
+                origin + m.HOLD_NOISE[i], hi + m.POWER_SHIFT[i]
+            ):
+                result[i] = hi
+        return result
+
+    def _control_sample(self, s):
+        if not self.power_hold:
+            return s
+        return dict(
+            s,
+            positions=self.power_position(s, s["positions"]),
+            target_positions=self.power_position(s, s["target_positions"]),
+            raw_positions=s["positions"],
+            raw_target_positions=s["target_positions"],
+        )
+
+    def _retire_power_hold(self, s):
+        hold = self.power_hold
+        if not hold:
+            return
+        source, edges = hold
+        if source != (s["feedback_generation"], s["takeover_generation"]) or not s["enabled"]:
+            self.power_hold = None
+            return
+        # Once back inside the normal range an axis must never reuse an old offset.
+        remaining = tuple(
+            None
+            if all(lo <= s[key][i] <= hi for key in ("positions", "target_positions"))
+            else origin
+            for i, (origin, (lo, hi, _)) in enumerate(zip(edges, m.BOUNDS))
+        )
+        if remaining != edges and self.power_hold is hold:
+            self.power_hold = (source, remaining) if any(v is not None for v in remaining) else None
+
+    def _observe_alarm(self, s, now):
+        # Never block the feedback reader or controller_manager on port 29999.
+        if s["robot_mode"] != 9 and "controller alarm" not in s["errors"]:
+            self._alarm_source = self.alarm = None
+            return
+        if self._alarm_source is None or self._alarm_source[0] != self.generation:
+            self._alarm_source = (self.generation, s["timestamp_ms"])
+            self._alarm_query_at = 0
+            self.alarm = None
+        if now < self._alarm_query_at or (self._alarm_thread and self._alarm_thread.is_alive()):
+            return
+        source = self._alarm_source
+        self._alarm_query_at = now + 1.0
+
+        def query():
+            try:
+                detail = protocol.read_alarm(self.host)
+            except (OSError, RuntimeError, ValueError, RecursionError):
+                detail = dict(groups=None, message="控制器处于报警模式，报警码读取失败")
+            if source is self._alarm_source and not self.closed.is_set():
+                self.alarm = detail
+
+        self._alarm_thread = threading.Thread(target=query, daemon=True, name="m1-alarm")
+        self._alarm_thread.start()
+
     def _read(self):
         identity = None
         while not self.closed.is_set():
@@ -151,7 +249,11 @@ class Hardware:
                                 identity = s["robot_type"]
                             if identity != s["robot_type"]:
                                 raise IdentityError("robot type changed")
-                            if s["drag"] or s["jog"] or s["robot_mode"] in (6, 8, 11):
+                            if (
+                                s["drag"]
+                                or s["robot_mode"] in (6, 8)
+                                or ((s["jog"] or s["robot_mode"] == 11) and not self.local_jog)
+                            ):
                                 self.takeovers += 1
                             if not advanced:
                                 # Keep the measurement and its original time together
@@ -169,10 +271,15 @@ class Hardware:
                                 continue
                             s["feedback_generation"] = self.generation
                             s["takeover_generation"] = self.takeovers
+                            self._observe_alarm(s, now)
+                            self._retire_power_hold(s)
                             move = self.wide_move
                             if move is not None and not self.wide_fault:
                                 try:
-                                    move.check(s)
+                                    move.check(
+                                        self._control_sample(s),
+                                        running=self.motion_speeds is not None,
+                                    )
                                 except (ValueError, RuntimeError) as exc:
                                     self.wide_fault = str(exc)
                             if self.stroke and not self.stroke_fault:
@@ -211,7 +318,10 @@ class Hardware:
                 self.wide_fault = WIDE_FREEZE
             raise RuntimeError(self.wide_fault or "source_timestamp_frozen over 500 ms")
         return dict(
-            s,
+            self._control_sample(s),
+            controller_alarm=self.alarm
+            if s["robot_mode"] == 9 or "controller alarm" in s["errors"]
+            else None,
             feedback_age=age,
             feedback_packet_age=packet_age,
             feedback_frozen=clock.arrival > when,
@@ -239,11 +349,16 @@ class Hardware:
             raise RuntimeError("feedback or physical ownership changed; stop not sent")
         return s
 
-    def preflight(self):
+    def preflight(self, *, connection=None):
         s = self.read()
         if not self.write or not idle(s) or not compatible(s):
             raise RuntimeError("need writable, idle M1 Pro with verified zero frames")
-        if protocol.mode_query(self.host) != s["robot_mode"]:
+        mode = (
+            protocol.mode_query(self.host)
+            if connection is None
+            else protocol.mode_query(self.host, connection=connection)
+        )
+        if mode != s["robot_mode"]:
             raise RuntimeError("dashboard and feedback disagree")
         # Require a quiet window of distinct samples, not just one idle flag.
         deadline = time.monotonic() + FREEZE_LIMIT + STALE
@@ -288,10 +403,21 @@ class Hardware:
         after = self.read()["timestamp_ms"]
         while time.monotonic() < deadline:
             s = self.read()
+            if enabled is True and s["robot_mode"] == 9:
+                alarm = s.get("controller_alarm") or {}
+                raise RuntimeError(alarm.get("message") or "使能后控制器报警，请查看报警码")
+            # Mode 9 overrides the power mode. A stationary drive with the
+            # enable bit off can still have a persistent controller alarm.
+            off_with_alarm = (
+                enabled is False
+                and s["robot_mode"] == 9
+                and not s["enabled"]
+                and not any(s[k] for k in ("drag", "running", "jog", "paused"))
+            )
             if (
                 not s["feedback_frozen"]
                 and s["timestamp_ms"] > after
-                and idle(s)
+                and (idle(s) or off_with_alarm)
                 and (enabled is None or s["enabled"] == enabled)
             ):
                 if (
@@ -316,12 +442,12 @@ class Hardware:
         protocol.request(self.host, 30003, "Sync()")
         return self.preflight()
 
-    def prepare(self, q, anchor):
+    def prepare(self, q, anchor, acceleration=1):
         s = self._verified_start(q)
         if not s["enabled"] or not wide.fine_step_allowed(s["positions"], anchor, q, STEP):
             raise RuntimeError("outside commissioning envelope or disabled")
-        checked(s["positions"])
-        return protocol.joint_command(q)
+        measured(s["positions"])
+        return protocol.joint_command(q, acceleration=acceleration)
 
     def prepare_vertical(self, stroke, q, index):
         s = self._verified_start(q)
@@ -343,5 +469,7 @@ class Hardware:
     def close(self):
         self.closed.set()
         self.thread.join(1.0)
+        if self._alarm_thread:
+            self._alarm_thread.join(timeout=0.5)
         if self.guard:
             self.guard.close()

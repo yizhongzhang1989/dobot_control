@@ -8,28 +8,65 @@ from robot_application_toolkit.ros_state import RosControlUnavailable, RosRobotC
 
 
 class M1RosClient(RosRobotClient):
-    def preview_flange(self, xyzr_si):
-        """Inspect all base-frame flange solutions (m, m, m, rad); never dispatch."""
-        from .clearance import preview_flange
+    # The generic toolkit client also serves robots with streaming drives.
+    # Do not expose its servo commands on the M1 client or its scoped copies.
+    servo_joints = servo_pose = servo_twist = None
 
-        return preview_flange(self.info(), self.query_state(), xyzr_si)
+    def preview_point(self, *, speed_j, positions=None, pose=None, frame="base", acc_j=None):
+        """Review a joint endpoint or TCP pose, without submitting any motion."""
+        if not self.server_instance:
+            self.info()
+        target = dict(speed_j=speed_j, positions=positions, pose=pose, frame=frame)
+        if acc_j is not None:
+            target["acc_j"] = acc_j
+        return self._rpc("preview_cartesian_path", {"point_target": target})
 
-    def preview_joint_path(self, waypoints):
-        """Read a pinned ROS snapshot and screen absolute joint waypoints in SI."""
-        from .clearance import preview
-
-        return preview(self.info(), self.query_state(), waypoints)
-
-    def submit_movej(self, positions, duration=None, *, joint_goal_tolerances=None):
-        """Return a receipt instead of raising on a submission or transport failure."""
+    def submit_point(self, review):
+        """Submit one original plan ID, never substitute a target or retry."""
+        if not isinstance(review, dict) or not review.get("plan_id"):
+            raise ValueError("Expected a point preview")
         return self._submit_once(
-            lambda c: c.movej(positions, duration, joint_goal_tolerances=joint_goal_tolerances)
+            lambda client: client._rpc(
+                "movel" if review.get("interpolation") == "MovL" else "movej",
+                {"point_id": review["plan_id"]},
+            )
         )
 
-    def submit_wide_joint(self, axis, position, *, start_state, speed_j=None):
+    def preview_flange(self, xyzr_si):
+        """Inspect all base-frame flange solutions (m, m, m, rad); never dispatch."""
+        return self._rpc("preview_cartesian_path", {"xyzr_si": xyzr_si})
+
+    def preview_joint_path(self, waypoints):
+        """Read a pinned ROS snapshot and interpolate absolute joint waypoints in SI."""
+        return self._rpc("preview_cartesian_path", {"waypoints": waypoints})
+
+    def movej(self, positions, duration=None, *, joint_goal_tolerances=None, acc_j=None):
+        if acc_j is None:
+            return super().movej(positions, duration, joint_goal_tolerances=joint_goal_tolerances)
+        return self._rpc(
+            "movej",
+            dict(
+                positions=list(positions),
+                duration=duration,
+                joint_goal_tolerances=joint_goal_tolerances,
+                acc_j=acc_j,
+            ),
+        )
+
+    def submit_movej(self, positions, duration=None, *, joint_goal_tolerances=None, acc_j=None):
+        """Return a receipt instead of raising on a submission or transport failure."""
+        return self._submit_once(
+            lambda c: c.movej(
+                positions, duration, joint_goal_tolerances=joint_goal_tolerances, acc_j=acc_j
+            )
+        )
+
+    def submit_wide_joint(self, axis, position, *, start_state, speed_j=None, acc_j=None):
         """Return the receipt for one reviewed endpoint without replaying it."""
         return self._submit_once(
-            lambda c: c.move_wide_joint(axis, position, start_state=start_state, speed_j=speed_j)
+            lambda c: c.move_wide_joint(
+                axis, position, start_state=start_state, speed_j=speed_j, acc_j=acc_j
+            )
         )
 
     def _submit_once(self, send):
@@ -235,7 +272,7 @@ class M1RosClient(RosRobotClient):
             dict(action="adopt_verified_stop", candidate=candidate, confirmed=True),
         )
 
-    def move_wide_joint(self, axis, position, *, start_state, speed_j=None):
+    def move_wide_joint(self, axis, position, *, start_state, speed_j=None, acc_j=None):
         """Submit one absolute SI target from a reviewed, enabled query_state() snapshot.
 
         The controller handles its own watchdog. This returns admission,
@@ -278,4 +315,6 @@ class M1RosClient(RosRobotClient):
             if "wide_joint_speed" not in info["capabilities"]:
                 raise RuntimeError("Controller does not support selecting a motion speed")
             body["speed_j"] = speed_j
+        if acc_j is not None:
+            body["acc_j"] = acc_j
         return self._rpc("movej", {"wide": body})

@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 WEB = Path(__file__).resolve().parents[1] / "dobot_control"
 
@@ -34,14 +34,14 @@ def test_wide_axis_drafts_and_single_dispatch():
     limits = [(0.435, 10, 4), (0.348, 10, 4), (0.080, 12, 5), (math.pi / 2, 8, 4)]
     axes = [
         dict(
-            lower=v - (0.005 if i == 2 else step),
+            lower=v - step,
             upper=v + step,
             speed_j=speed,
             acc_j=acc,
             speed_j_negative=5 if i == 2 else speed,
             acc_j_negative=3 if i == 2 else acc,
-            available=i >= 2,
-            reason="水平转动前先将 J3 升至 135 mm 以上" if i < 2 else "",
+            available=True,
+            reason="",
         )
         for i, (v, (step, speed, acc)) in enumerate(zip(q, limits))
     ]
@@ -132,7 +132,7 @@ def test_wide_axis_drafts_and_single_dispatch():
             if path == "/"
             else "assets/model/m1pro.urdf"
             if path == "/robot/model.urdf"
-            else path[1:]
+            else path[1:].replace("robot/meshes/", "assets/model/meshes/")
         )
         if not file.is_file() or not file.resolve().is_relative_to(WEB):
             return route.abort()
@@ -160,18 +160,20 @@ def test_wide_axis_drafts_and_single_dispatch():
             page.wait_for_function("() => document.querySelector('#wide-target').value !== '150'")
             assert send.is_disabled()
             target.fill("150")
-            assert send.is_enabled()
+            # Freshness and draft validation are updated on separate ticks.
+            expect(send).to_be_enabled()
             state.update(mode="disabled", enabled=False, command_ready=False)
             page.wait_for_function("()=>!document.querySelector('#enable').hidden")
             state.update(mode="idle", enabled=True, command_ready=True)
             page.wait_for_function("()=>document.querySelector('#enable').hidden")
             assert send.is_disabled() and float(target.input_value()) == pytest.approx(96.1)
             page.locator("#wide-axis-1").click()
-            assert "135 mm" in page.locator("#wide-issue").inner_text()
-            assert send.is_disabled()
+            target.fill("-40")
+            expect(send).to_be_enabled()
+            assert not motions
             page.locator("#wide-axis-4").click()
             target.fill("130")
-            assert send.is_enabled()
+            expect(send).to_be_enabled()
             assert "J4" in send.inner_text()
             page.locator("#wide-axis-3").click()
             page.locator("#wide-plus").click()
@@ -231,7 +233,8 @@ def test_wide_axis_drafts_and_single_dispatch():
             page.locator("#wide-anchor").click()
             assert float(target.input_value()) == pytest.approx(96.1, abs=0.0002)
             assert "5%" in page.locator("#wide-ratios").inner_text()
-            assert send.is_enabled() and len(motions) == 1
+            expect(send).to_be_enabled()
+            assert len(motions) == 1
             for rejection, label in [("ROS REJECTED: range", "已拒绝"), ("timeout", "结果未知")]:
                 send.click()
                 page.wait_for_function(
@@ -246,7 +249,7 @@ def test_wide_axis_drafts_and_single_dispatch():
             page.locator("#wide-current").click()
             assert send.is_disabled()
             target.fill("130")
-            assert send.is_enabled()
+            expect(send).to_be_enabled()
             paused = True
             page.wait_for_function("() => document.querySelector('#wide-execute').disabled")
             page.wait_for_function(

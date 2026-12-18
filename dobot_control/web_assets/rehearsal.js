@@ -1,10 +1,5 @@
 import { $, axisLabels, elem, fields, fill, fixed, native, number, rad, request, si, yaw } from './common.js';
 
-const pairs = {
-  forearm_mast: '小臂与立柱',
-  wrist_base: '腕部与底座',
-  forearm_carriage: '小臂与升降座',
-};
 const text = (q) => native(q).map((v, i) => fixed(v, 2) + (i === 2 ? ' mm' : '°')).join(' / ');
 const identity = (s) => [s?.instance_id, s?.frames?.revision ?? s?.frames_revision, s?.feedback_generation,
   s?.takeover_generation].join(':');
@@ -48,7 +43,7 @@ export function setupRehearsal(ui) {
     return s?.connected && !s.motion && !s.streaming && !s.errors?.length &&
       !s.stop_unconfirmed && !s.recovery_required && ['idle', 'disabled'].includes(s.mode) &&
       ui.packetAge < 0.2 && identity(s) === source &&
-      review.start.every((x, i) => Math.abs(x - s.positions[i]) <= ui.info.joint_goal_tolerances[i]);
+      review.start.every((x, i) => Math.abs(x - (s.control_positions ?? s.positions)[i]) <= ui.info.joint_goal_tolerances[i]);
   }
   function resetSolutions() {
     lookup++;
@@ -88,20 +83,19 @@ export function setupRehearsal(ui) {
       if (identity(review) !== source || !stillCurrent(review) || review.motion_authorized !== false)
         throw Error('起点或控制器已变化，请重新查找。');
       solutions = review;
-      options.replaceChildren(elem('p', '仅检查终点。选取后请添加点位，再检查整段路径。', 'hint'));
+      options.replaceChildren(elem('p', '仅列出关节解。选取后可添加点位并生成预演。', 'hint'));
       for (const item of review.candidates) {
         const row = elem('div', undefined, 'line preview-point');
         const choose = elem('button', '选取', 'link');
         const current = item.positions.every((x, i) =>
           Math.abs(x - review.start[i]) <= ui.info.joint_goal_tolerances[i]);
-        const note = item.status === 'clear' ? '' : ' · ' + pairs[item.pair] + '间距不足或未知';
-        choose.onclick = () => {
+          choose.onclick = () => {
           if (solutions !== review || !stillCurrent(review)) return resetSolutions();
           fill(inputs, native(item.positions));
           $('flange-picker').open = false;
           inputs[0].focus();
         };
-        row.append(elem('span', (current ? '实测附近 · ' : '') + text(item.positions) + note), choose);
+        row.append(elem('span', (current ? '实测附近 · ' : '') + text(item.positions)), choose);
         options.append(row);
       }
     } catch (e) {
@@ -142,7 +136,7 @@ export function setupRehearsal(ui) {
       $('flange-picker').hidden = !ui.info.flange_preview;
       fillFlange();
       points.length = 0;
-      fill(inputs, native(s.positions));
+      fill(inputs, native(s.control_positions ?? s.positions));
       const lower = native(ui.info.joint_limits.map(x => x.lower));
       const upper = native(ui.info.joint_limits.map(x => x.upper));
       inputs.forEach((el,i) => {
@@ -174,7 +168,7 @@ export function setupRehearsal(ui) {
     if (!result || !stillCurrent(result)) return invalidate('预演已失效，请重新检查。');
     if (suspended) {
       suspended = false;
-      ui.viewer?.rehearsalPath?.(result.samples, !result.clear);
+      ui.viewer?.rehearsalPath?.(result.samples);
     }
     const q = result.samples[index];
     const segment = Math.max(1, Math.ceil(index / result.step_count));
@@ -182,13 +176,13 @@ export function setupRehearsal(ui) {
     scrub.style.setProperty('--fill', 100 * index / Number(scrub.max) + '%');
     $('preview-index').textContent = 'P' + segment + ' · ' + Math.round(index / scrub.max * 100) + '%';
     $('preview-pose').textContent = text(q);
-    ui.viewer?.rehearse?.(q, result.segments[segment - 1].status !== 'clear');
+    ui.viewer?.rehearse?.(q);
   }
   function seek(index) {
     pause();
     show(index);
   }
-  $('preview-live').onclick = () => fill(inputs, native(ui.state.positions));
+  $('preview-live').onclick = () => fill(inputs, native(ui.state.control_positions ?? ui.state.positions));
   $('preview-add').onclick = () => {
     try {
       const q = si(inputs.map(number));
@@ -208,7 +202,7 @@ export function setupRehearsal(ui) {
     invalidate();
     busy = true;
     const version = generation;
-    summary.textContent = '正在检查路径…';
+    summary.textContent = '正在生成预演…';
     update();
     try {
       const review = await request('joint-preview', { waypoints: points });
@@ -217,18 +211,15 @@ export function setupRehearsal(ui) {
           !stillCurrent(review) || review.motion_authorized !== false)
         throw Error('预演期间起点或控制器发生变化，请重新检查。');
       result = review;
-      const bad = review.segments.filter(x => x.status !== 'clear');
       const singular = review.segments.filter(x => x.near_singularity);
-      summary.dataset.kind = bad.length ? 'risk' : singular.length ? 'warn' : 'clear';
-      summary.textContent = bad.length ? bad.map(x =>
-        'P' + x.index + ' · ' + pairs[x.pair] + (x.status === 'risk' ? '可能干涉' : '间距无法确认')).join('；')
-        : '已检查 ' + points.length + ' 段，名义包络未发现干涉';
+      summary.dataset.kind = singular.length ? 'warn' : 'preview';
+      summary.textContent = '预演 ' + points.length + ' 段 · 未检查自碰撞';
       if (singular.length) summary.append(elem('div', singular.map(x => 'P' + x.index).join('、') +
         ' 接近伸直奇异位形，注意笛卡尔速度。'));
       $('preview-player').hidden = false;
       scrub.max = review.samples.length - 1;
-      ui.viewer?.rehearsalPath?.(review.samples, !!bad.length);
-      seek(bad.length ? bad[0].end_sample : Number(scrub.max));
+      ui.viewer?.rehearsalPath?.(review.samples);
+      seek(Number(scrub.max));
     } catch (e) {
       if (generation === version) invalidate(e.message);
     } finally {

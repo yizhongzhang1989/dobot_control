@@ -5,6 +5,7 @@ from pathlib import Path
 
 from robot_application_toolkit.cartesian_preview import preview
 
+from . import rehearsal
 from .calibration import CalibrationSession
 from .settings import Settings
 
@@ -31,7 +32,7 @@ class Configuration:
     def _stationary(self):
         if not self.writable or self.closed.is_set() or self.stopping.is_set():
             raise RuntimeError("Configuration writes require an available writable controller")
-        if self.armed or self.stream or self.active:
+        if self.armed or self.jog_session or self.active:
             raise RuntimeError("Stop and release motion controllers before changing configuration")
         self.calibration_session.require_stationary(self.state())
 
@@ -79,9 +80,29 @@ class Configuration:
         with self._lock:
             return self.parameters.load(name)
 
-    def preview_cartesian_path(self, poses, *, speed=0.005, angular_speed=0.05):
+    def preview_cartesian_path(
+        self,
+        poses=None,
+        *,
+        speed=0.005,
+        angular_speed=0.05,
+        point_target=None,
+        waypoints=None,
+        xyzr_si=None,
+    ):
+        if sum(v is not None for v in (poses, point_target, waypoints, xyzr_si)) != 1:
+            raise ValueError("Expected one preview request")
+        if waypoints is not None or xyzr_si is not None:
+            with self._lock:
+                if waypoints is not None:
+                    return rehearsal.preview(self.info(), self.state(), waypoints)
+                return rehearsal.preview_flange(self.info(), self.state(), xyzr_si)
+        if point_target is not None:
+            if not isinstance(point_target, dict):
+                raise ValueError("Expected one point target")
+            return self._preview_point(**point_target)
         if self.hardware:
-            raise RuntimeError("Cartesian execution is not available on this firmware")
+            raise RuntimeError("Use a single TCP point preview for hardware MovL")
         return preview(self, poses, speed=speed, angular_speed=angular_speed)
 
     def calibration(self):

@@ -1,11 +1,11 @@
-"""Standard trajectory action, simulation only, serialized with all other producers."""
+"""Public trajectory action: simulated paths or one measured firmware joint move."""
 
 import time
 
 from control_msgs.action import FollowJointTrajectory as Follow
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
-from .model import NAMES
+from .model import NAMES, checked
 
 
 class Trajectory:
@@ -45,7 +45,17 @@ class Trajectory:
         with self.robot._lock:
             try:
                 self.robot._ready()
-            except RuntimeError:
+                if self.robot.hardware:
+                    p = trajectory.points[0]
+                    if (
+                        len(trajectory.points) != 1
+                        or p.time_from_start.sec
+                        or p.time_from_start.nanosec
+                        or len(p.positions) != len(NAMES)
+                    ):
+                        return GoalResponse.REJECT
+                    checked([p.positions[trajectory.joint_names.index(n)] for n in NAMES])
+            except (ValueError, RuntimeError):
                 return GoalResponse.REJECT
         return GoalResponse.ACCEPT
 
@@ -54,17 +64,29 @@ class Trajectory:
         names = list(trajectory.joint_names)
         result = Follow.Result()
         try:
-            points = [
-                dict(
-                    positions=list(p.positions),
-                    time_from_start=p.time_from_start.sec + p.time_from_start.nanosec * 1e-9,
-                )
-                for p in trajectory.points
-            ]
-            task = self.robot.trajectory(points, names)
+            if self.robot.hardware:
+                # Never let a public action bypass the endpoint review or report
+                # the inner controller's success as firmware completion.
+                with self.robot._lock:
+                    if handle.is_cancel_requested:
+                        handle.canceled()
+                        return result
+                    q = [trajectory.points[0].positions[names.index(n)] for n in NAMES]
+                    review = self.robot._preview_point(positions=q, speed_j=10)
+                    task = self.robot.movej(point_id=review["plan_id"])
+            else:
+                points = [
+                    dict(
+                        positions=list(p.positions),
+                        time_from_start=p.time_from_start.sec + p.time_from_start.nanosec * 1e-9,
+                    )
+                    for p in trajectory.points
+                ]
+                task = self.robot.trajectory(points, names)
             while True:
                 with self.robot._lock:
-                    status = self.robot.motion(task["id"])["status"]
+                    motion = self.robot.motion(task["id"])
+                    status = motion["status"]
                     if status != "running":
                         break
                     if handle.is_cancel_requested:
@@ -72,17 +94,18 @@ class Trajectory:
                         handle.canceled()
                         return result
                     state = self.robot.state()
-                feedback = Follow.Feedback(joint_names=names)
-                feedback.header.stamp = self.node.node.get_clock().now().to_msg()
-                feedback.actual.positions = [state["positions"][NAMES.index(n)] for n in names]
-                handle.publish_feedback(feedback)
+                if state["connected"] and len(state["positions"]) == len(NAMES):
+                    feedback = Follow.Feedback(joint_names=names)
+                    feedback.header.stamp = self.node.node.get_clock().now().to_msg()
+                    feedback.actual.positions = [state["positions"][NAMES.index(n)] for n in names]
+                    handle.publish_feedback(feedback)
                 time.sleep(0.02)
             if status == "succeeded":
                 handle.succeed()
             else:
                 handle.abort()
                 result.error_code = Follow.Result.GOAL_TOLERANCE_VIOLATED
-                result.error_string = status
+                result.error_string = motion["error"] or status
         except (RuntimeError, ValueError) as exc:
             handle.abort()
             result.error_code = Follow.Result.INVALID_GOAL

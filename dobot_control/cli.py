@@ -69,7 +69,9 @@ def diagnose(host, count):
         )
     if not compatible(sample):
         result["blockers"].append("unexpected TCP or coordinate frames")
-    for name, value, (lo, hi, _) in zip(model.NAMES, sample["positions"], model.BOUNDS):
+    reference = model.feedback_reference(model.start_positions(sample))
+    result["reference_joints"] = model.native(reference)
+    for name, value, (lo, hi, _) in zip(model.NAMES, reference, model.BOUNDS):
         if not lo <= value <= hi:
             result["blockers"].append(f"{name} outside command envelope [{lo:.5g}, {hi:.5g}] SI")
     dashboard, failures = protocol.read_dashboard(host)

@@ -41,7 +41,7 @@ launch 退出码为零无法确认硬件组件已正常关闭。
 
 控制器拒绝并发离散目标，不排队、不覆盖在途目标。各页面按自己的动作编号核对终态，
 不能把另一页的最新动作当作本页结果。页面关闭、后台标签页限频或网络断开不会撤销
-已受理的离散动作。仿真连续输入仍有独立超时；ROS 主循环停止推进时，独立的心跳线程
+已受理的离散动作。原生按住点动有独立超时；ROS 主循环停止推进时，独立的心跳线程
 停止向管理器报活。物理接管、报警、失联、工作区、停止及显式恢复检查仍在后台执行。
 只读部署不能通过共享指令模式写入。升级时同时更新工具库、M1 后台和网页进程；
 已加载旧版控制服务的页面显示只读，刷新页面不会更新 ROS 进程。
@@ -94,10 +94,66 @@ CSV 中 `identical` 是对先前完整包的字节比较，`arrival_ms` 是接�
   底层 `hardware/state.target_positions` 是插件最近持有的位置参考。
 - `robot_state_publisher` 从基座发布到法兰；活动 TCP 由应用通过
   `flange → tcp` 动态 TF 发布。每个 namespace 使用独立的 frame 前缀。
-- 仿真通过 `joint_trajectory_controller/follow_joint_trajectory` 执行定时规划，
-  通过 `forward_position_controller/commands` 接受实时参考。可在静止时原子配置仿真速度
+- 仿真通过 `joint_trajectory_controller/follow_joint_trajectory` 执行定时规划。
+  可在静止时原子配置仿真速度
   `hardware:simulation.velocity_limits`，每轴一个 DOUBLE，按 rad/s、rad/s、m/s、rad/s 排列。
   仅仿真支持此驱动参数。
+
+## Dashboard 和独立 ROS 客户端
+
+网页进程只接收交互、显示状态并通过 ROS 客户端访问控制服务。后端负责预检、逆解、
+控制器切换和停止。网页使用 HTTP 发送请求，WebSocket 只推送状态。
+
+| 操作 | 网页请求（/api 下） | 后端执行 |
+| --- | --- | --- |
+| 关节定位、精调单步、单轴大行程 | 定位先 `point-preview`，再 `movej`；精调 `movej`；单轴 `wide-joint` | 真机 JTC 提交单个 JointMovJ 端点 |
+| TCP 编辑后执行 | 真机先 `point-preview`，再 `movel` | 仿真轨迹控制器；真机位置控制器提交已核对的 MovL 端点 |
+| 原生按住点动 | `jog` | 仅限显式启用的真机，按方向启动 MoveJog，松开停止 |
+
+仿真和真机均不提供周期关节、位姿或速度命令接口。升级时去掉旧的连续输入启动参数，
+改用点位提交或单轴点动。状态字段 `streaming` 仅反映原生点动是否仍在进行或确认停止。
+`forward_position_controller` 用于后端向真机插件提交 TCP 直线端点和原生点动保持值，
+不提供直接向硬件发送任意参考的权限。
+
+### 真机关节单点 Action
+
+具备 `joint_endpoint_action` 能力的独立可写实例提供 `/<namespace>/follow_joint_trajectory`
+（标准 `control_msgs/action/FollowJointTrajectory`）。真机只接收四个关节各一次、单个
+`time_from_start=0` 的位置目标，允许按关节名重排；不接受定时、多点、导数、力矩或自定义容差。
+此入口使用 SpeedJ=10% 和按方向选取的 AccJ。需要指定倍率时用
+[`preview_point` 和 `submit_point`](point-motion.md)。两种入口都经过同一目标核验、单次交接和停止处理。
+
+应用通过内部 `joint_trajectory_controller/follow_joint_trajectory` 下发单个零时刻目标，
+保留 JTC 默认插补设置，零时刻目标没有插补段。首采样的路径容差为各轴目标距离加到位容差；
+最终位置、静止速度和固件时限独立核对。SpeedJ 与 AccJ 在单次签名请求中绑定，
+不是轨迹点的速度和加速度导数。运动记录中的 `jtc_goal_id`、`jtc_status` 用于核对内部结果。
+只有内部 Action 成功、对应固件动作收到应答并确认停稳后，对外才报告成功。
+Dashboard 停止和公开 Action 取消都先执行硬件停止，再撤销控制器；不要直接取消内部 JTC 目标。
+
+### 原生 JTC 行为对照
+
+在 ROS 2 Humble、`joint_trajectory_controller` 2.54.1 下，用标准
+`FollowJointTrajectory`、实际控制器管理器、M1 驱动和本机固件回环测试了以下行为。
+这些结果描述软件接口，不代表实机时延、速度或制动性能。
+
+| 输入 | 回环结果 |
+| --- | --- |
+| 只有终点，时间为 0 | `splines` 和 `none` 均可发送一次 JointMovJ；速度仍来自驱动的单次请求。 |
+| 只有终点，时间大于 0 | 默认 `splines` 生成未经授权的中间目标，驱动拒绝；`none` 等到该时间才给出终点。 |
+| 起点时间为 0，另有定时终点 | `none` 从该段开始就给出终点；大步长可能立即超出路径容差，Action 返回 -4。 |
+| 多段，`none` | 到分段时间会给出下一个终点，不等待上一条固件动作完成。驱动拒绝额外目标。 |
+| 取消正在执行的 Action | JTC 改写位置参考，触发驱动故障停止；显式硬件停止可正常撤销控制器。 |
+
+即使只发一个零时刻终点，关节位置和速度进入容差时，JTC 也可能已报告成功，
+而固件仍处于运行模式。应用仍需核对固件应答、空闲状态和停稳证据。
+仅切换控制器或关闭插补无法替代这一流程。
+
+在已加载工作空间的空闲本机 DDS 域中复现，测试只在临时配置中更改插补模式：
+
+```bash
+ROS_DOMAIN_ID=184 ROS_LOCALHOST_ONLY=1 ROBOT_TEST_ROS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  .venv/bin/python -m pytest -q -s tests/dds_jtc.py
+```
 
 ## 不中断记录程序的结果查询
 
@@ -159,13 +215,16 @@ with M1RosClient("/m1pro") as robot:
 
 ## 固件队列的限制
 
-M1 Pro 的 30003 接口是队列执行，不能把轨迹插值后逐周期发送。真实硬件只接受应用明确授权的
-单次 `movej`。关节时间轨迹、直接向标准位置 topic 发送目标、TCP 速度流及笛卡尔直线/圆弧均
+`info.self_collision_check=false` 表示执行层不计算自碰撞。上层负责在提交目标前检查路径。
+
+M1 Pro 的 30003 接口是队列执行，不能把轨迹插值后逐周期发送。真实硬件只接受应用明确授权的运动目标。
+[快速定位和 TCP 直线](point-motion.md)分别使用单条 JointMovJ 和 MovL。上层负责指定所有中间目标，
+驱动不拆分请求或自动绕行。关节时间轨迹、直接向标准位置 topic 发送目标、TCP 速度流及圆弧均
 不能用来绕过该限制。工位硬件入口不提供写许可，现场额外条件见[调试流程](commissioning.md)。
 
 1. 控制器和管理器在同一次可写 launch 中取得仅本轮有效的配对材料，不写入 URDF、参数文件或日志。
    用户仍需显式使能。对未配对的原始使能服务调用，后端拒绝写入。
-2. 应用选择 forward 控制器。经硬件层原子参数服务提交的短期授权绑定端点、一次性 ID、
+2. 应用按动作选择 JTC 或 forward 控制器。经硬件层原子参数服务提交的短期授权绑定端点、倍率、一次性 ID、
    设备代次和截止时间。仅提交参数不会产生动作；未经授权、过期或被修改的目标被拒绝。
    参数服务是内部交接入口，不是长期配置或控制凭据。每次提交前重新选择控制器，先收到
    当前实测位置的保持参考，再接受单次授权。落在到位容差内的同位置请求不视为新运动。
@@ -196,10 +255,12 @@ ROS_DOMAIN_ID=213 ROS_LOCALHOST_ONLY=1 bash scripts/acceptance.sh
 ```
 
 验收先在 `tests/test_*.py` 中执行离线检查，再由 `tests/dds_manager.py` 核对管理器与看门狗，
-`tests/dds_motion.py` 核对运动和恢复，`tests/dds_dashboard.py` 核对浏览器端到端行为。
+`tests/dds_jtc.py` 核对 JTC 与固件终态的差异、公开 Action 及取消，
+`tests/dds_point.py` 核对单点、直线和点动，`tests/dds_motion.py` 核对运动和恢复，
+`tests/dds_dashboard.py` 核对浏览器端到端行为。
 另外覆盖安装后的仿真控制器、标定和离线页面。设置 `ROBOT_TEST_BROWSER=0` 时跳过浏览器检查。
 
-DDS 域必须独立且空闲。该脚本DDS 域必须独立且空闲。第二个命令启动真实管理器及标准控制器，固件链路测试使用本机
+DDS 域必须独立且空闲。该脚本启动真实管理器及标准控制器，固件链路测试使用本机
 127.0.0.1 的三个测试端口；任一端口占用会失败，不访问工位机器人。验证默认未使能、
 控制器互斥、动作终态、心跳过期、只读退出、签名单次下发、320 ms 延迟应答期间的连续反馈
 及 350 ms 延迟应答期间的停止抢占。回环测试不能充当真机验收。

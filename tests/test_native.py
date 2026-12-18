@@ -20,6 +20,7 @@ def sample(stamp, z=0.12):
 
 def test_native_matches_independent_decoder():
     raw = sample(12345)
+    raw[1008], raw[1019], raw[1021] = 1, 7, 3
     struct.pack_into("<QQ", raw, 8, 0x123456789, 0x100000000000001)
     struct.pack_into("<4d", raw, 480, 2.0, -3.0, 4.0, 5.0)
     struct.pack_into("<4d", raw, 1120, 4.0, 5.0, 6.0, 7.0)
