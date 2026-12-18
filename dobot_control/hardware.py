@@ -58,6 +58,8 @@ class Hardware:
         self.connection_lost = False
         self.generation = 0
         self.takeovers = 0
+        self.last_non_drag = 0
+        self.last_drag_source = None
         self.local_jog = False
         self._alarm_thread = None
         self._alarm_query_at = 0.0
@@ -222,9 +224,12 @@ class Hardware:
             try:
                 detail = protocol.read_alarm(self.host)
             except (OSError, RuntimeError, ValueError, RecursionError):
+                if self.alarm and self.alarm.get("groups"):
+                    # A failed poll must not erase the code from this alarm.
+                    return
                 detail = dict(groups=None, message="控制器处于报警模式，报警码读取失败")
             if source is self._alarm_source and not self.closed.is_set():
-                self.alarm = detail
+                self.alarm = dict(detail, feedback_generation=source[0], since_ms=source[1])
 
         self._alarm_thread = threading.Thread(target=query, daemon=True, name="m1-alarm")
         self._alarm_thread.start()
@@ -235,6 +240,7 @@ class Hardware:
             try:
                 with socket.create_connection((self.host, 30004), timeout=0.3) as sock:
                     self.generation += 1
+                    physical_mode = None
                     self.connection_lost = False
                     self.clock = FeedbackClock()
                     with closing(Receiver(sock.fileno(), read_only=not self.write)) as receiver:
@@ -249,12 +255,6 @@ class Hardware:
                                 identity = s["robot_type"]
                             if identity != s["robot_type"]:
                                 raise IdentityError("robot type changed")
-                            if (
-                                s["drag"]
-                                or s["robot_mode"] in (6, 8)
-                                or ((s["jog"] or s["robot_mode"] == 11) and not self.local_jog)
-                            ):
-                                self.takeovers += 1
                             if not advanced:
                                 # Keep the measurement and its original time together
                                 # with the updated packet clock in one atomic snapshot.
@@ -269,6 +269,22 @@ class Hardware:
                                 ):
                                     self.wide_fault = WIDE_FREEZE
                                 continue
+                            # Fence old plans once per physical operation. Remember
+                            # other takeovers even if the manager misses a short one.
+                            mode = None
+                            if s["robot_mode"] == 8 or (
+                                (s["jog"] or s["robot_mode"] == 11) and not self.local_jog
+                            ):
+                                mode = "other"
+                            elif s["drag"] or s["robot_mode"] == 6:
+                                mode = "drag"
+                            if mode and mode != physical_mode:
+                                self.takeovers += 1
+                                if mode != "drag":
+                                    self.last_non_drag = self.takeovers
+                                else:
+                                    self.last_drag_source = (self.generation, self.takeovers)
+                            physical_mode = mode
                             s["feedback_generation"] = self.generation
                             s["takeover_generation"] = self.takeovers
                             self._observe_alarm(s, now)

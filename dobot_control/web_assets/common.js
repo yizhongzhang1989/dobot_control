@@ -20,6 +20,25 @@ export const pose = (v) => ({
 });
 export const fixed = (n, precision = 3) => (Number.isFinite(n) ? n.toFixed(precision) : '—');
 
+export function alarmText(alarm) {
+  const text = alarm?.message || '控制器报警 · 正在读取报警码';
+  // The web process may be connected to a driver that only reports raw codes.
+  return alarm?.groups?.[0]?.includes(18) && !text.includes('目标位置触发关节限位')
+    ? text + '：目标位置触发关节限位，请重新选取运动点位' : text;
+}
+
+export function extensionHint(start, end) {
+  if (!Number.isFinite(start?.[1]) || !Number.isFinite(end?.[1])) return '';
+  // Two 200 mm links. The greatest radial reach on a straight line is
+  // at one of its endpoints. This is guidance, not a motion restriction.
+  const atStart = Math.abs(start[1]) <= Math.abs(end[1]);
+  const bend = Math.abs(atStart ? start[1] : end[1]);
+  const margin = 400 * (1 - Math.cos(bend / 2));
+  if (margin > 1) return '';
+  const tip = atStart ? '可先用关节定位收肘，再重新核对 TCP 目标。' : '建议将终点向内调整。';
+  return (atStart ? '起点' : '终点') + '距完全伸直仅 ' + fixed(margin, 2) + ' mm。' + tip;
+}
+
 export function driverFailure(state) {
   const fault = state?.last_fault;
   if (!fault) return null;
@@ -40,9 +59,9 @@ export function faultSummary(reason) {
   if (/source_timestamp_frozen|source_timestamp_gap|source_timestamp_reversed/.test(String(reason)))
     return '设备反馈时间戳冻结或跳变，请核对诊断页的设备间隔和接收间隔';
   const message = String(reason || '');
-  const rejected = message.match(/(DisableRobot|ResetRobot|EnableRobot) rejected: ErrorID=(-?\d+)/i);
+  const rejected = message.match(/(DisableRobot|ResetRobot|EnableRobot|ClearError) rejected: ErrorID=(-?\d+)/i);
   if (rejected) {
-    const action = { disablerobot: '失能', resetrobot: '停止', enablerobot: '使能' }[rejected[1].toLowerCase()];
+    const action = { disablerobot: '失能', resetrobot: '停止', enablerobot: '使能', clearerror: '清除报警' }[rejected[1].toLowerCase()];
     return '控制器拒绝' + action + '（ErrorID=' + rejected[2] + '），请核对实际状态和报警码';
   }
   if (/outside the permitted travel path/i.test(message)) return '起点变化，当前路径超出允许范围，请同步关节位置';

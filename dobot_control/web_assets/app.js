@@ -1,4 +1,4 @@
-import { $, $$, request, Session, sleep, fixed, native, xyzr, faultSummary, driverFailure, frozenAtFault } from './common.js';
+import { $, $$, request, Session, sleep, fixed, native, xyzr, faultSummary, driverFailure, frozenAtFault, alarmText, extensionHint } from './common.js';
 import { Telemetry } from './telemetry.js';
 import { setupMotion } from './motion.js';
 import { MotionTrace } from './motion_trace.js';
@@ -46,6 +46,7 @@ const ui = {
   busy: false,
   stopping: false,
   disabling: false,
+  clearing: false,
   session: new Session(),
   trace,
   report,
@@ -281,6 +282,53 @@ $('adopt-stop').onclick = () => ui.run(async () => {
     !s.stop_candidate && !s.enabled && !s.motion && !s.command_ready);
   report('已采用实测停点，驱动保持失能', 'success');
 });
+function canClear(s) {
+  return !!(ui.writable && ui.has('clear_fault') && s?.fault_review &&
+    !ui.stopping && !ui.disabling && !s.motion && !s.streaming &&
+    !s.running && !s.drag && !s.jog && !s.paused && !s.feedback_frozen &&
+    !s.ros2_control?.armed && !s.ros2_control?.claimed && !s.ros2_control?.stopping &&
+    [4, 5, 9].includes(s.robot_mode) &&
+    (s.robot_mode !== 9 || s.controller_alarm?.groups?.some(g => g.length)));
+}
+$('clear-fault-check').onchange = () => {
+  $('accept-clear-fault').disabled = !$('clear-fault-check').checked;
+};
+$('clear-fault').onclick = () => ui.run(async () => {
+  const s = ui.state;
+  if (!canClear(s)) throw Error('等待静止反馈和报警信息后再清除');
+  const review = s.fault_review, generation = ui.session.generation;
+  const dialog = $('confirm-clear-fault');
+  $('clear-fault-detail').textContent = (s.enabled ? '驱动仍使能' : '驱动已失能') +
+    ' · ' + (s.robot_mode === 9 ? alarmText(s.controller_alarm) : '恢复控制服务的停止状态');
+  $('clear-fault-check').checked = false;
+  $('accept-clear-fault').disabled = true;
+  dialog.returnValue = 'cancel';
+  const confirmed = await new Promise(resolve => {
+    dialog.onclose = () => resolve(dialog.returnValue === 'clear' && $('clear-fault-check').checked);
+    dialog.showModal();
+  });
+  if (!confirmed) return;
+  if (!canClear(ui.state) || generation !== ui.session.generation ||
+      JSON.stringify(review) !== JSON.stringify(ui.state.fault_review))
+    throw Error('当前报警或设备状态已变化，请重新核对');
+  ui.session.drop();
+  ui.session.modeChange = true;
+  ui.clearing = true;
+  refresh();
+  try {
+    report('正在清除故障并确认停止状态');
+    const result = await ui.session.post('clear-fault', { review, confirmed: true });
+    await feedback(state => state.instance_id === result.instance_id &&
+      state.command_generation === result.command_generation && !state.errors?.length &&
+      !state.controller_alarm && !state.recovery_required && !state.stop_unconfirmed &&
+      !state.command_ready && !state.motion && !state.streaming);
+    report(ui.state.enabled ? '故障已清除 · 驱动仍使能，继续操作请重新使能' :
+      '故障已清除 · 驱动已失能，可重新使能', 'success');
+  } finally {
+    ui.clearing = false;
+    ui.session.modeChange = false;
+  }
+});
 function confirmHardware() {
   $('confirm-workspace').checked = false;
   $('confirm-enable').disabled = true;
@@ -369,6 +417,10 @@ async function stop() {
   }
 }
 $('stop').onclick = stop;
+$('stop-during-clear').onclick = () => {
+  $('confirm-clear-fault').close('cancel');
+  stop();
+};
 $('stop-during-review').onclick = () => {
   $('confirm-stop-reference').close('cancel');
   stop();
@@ -413,6 +465,7 @@ function refresh() {
   $('ratio-brief').hidden = !hardware;
   $('ratio-brief').textContent = Number.isFinite(s?.speed_scaling) ? '倍率 ' + s.speed_scaling + '%' : '倍率 —';
   const faulted = !!(s?.errors?.length || s?.stop_unconfirmed || s?.recovery_required);
+  const guiding = !faulted && s?.connected && (s.mode === 'drag' || s.physical_teach?.pending);
   const stopped = s?.stop_latched && s.enabled && !faulted && !s.motion && !s.streaming &&
     !s.ros2_control?.armed && !s.ros2_control?.claimed && !s.ros2_control?.stopping;
   $('alarm-brief').textContent = !s ? '诊断日志' : faulted ? '故障 · 查看日志' : '运行日志';
@@ -420,7 +473,11 @@ function refresh() {
   $('light').className = 'light ' + (s ? 'online' : 'offline');
   $('connection').textContent = s ? '已连接' : '反馈中断';
   $('age').textContent = s ? Math.round(ui.feedbackAge * 1000) + ' ms' : '—';
-  $('enable').hidden = !!(s?.enabled && s?.robot_mode === 9) || !!s?.command_ready || !!s?.motion || !!s?.streaming;
+  const clearVisible = hardware && ui.info.dashboard_writable && ui.has('clear_fault') && (faulted || ui.clearing);
+  $('clear-fault').hidden = !clearVisible;
+  $('clear-fault').disabled = ui.busy || !canClear(s);
+  $('clear-fault').textContent = ui.clearing ? '清除中…' : '清除故障';
+  $('enable').hidden = clearVisible || !!guiding || !!(s?.enabled && s?.robot_mode === 9) || !!s?.command_ready || !!s?.motion || !!s?.streaming;
   $('enable').querySelector('span').textContent = s?.enabled
     ? '重新使能'
     : hardware
@@ -440,7 +497,7 @@ function refresh() {
     !!s?.recovery_required || !!s?.stop_unconfirmed || !!outside || !!s?.outside_workcell ||
     !!s?.outside_command_limits?.length || !!s?.enable_issue;
   $('disable').hidden = !s?.enabled;
-  $('disable').disabled = !ui.info?.dashboard_writable || ui.disabling || ui.stopping || !ui.has('disable');
+  $('disable').disabled = !ui.info?.dashboard_writable || ui.disabling || ui.clearing || ui.stopping || !ui.has('disable');
   $('stop').disabled = !ui.stoppable || ui.stopping;
   $('mode').textContent = !s
     ? '离线'
@@ -448,9 +505,11 @@ function refresh() {
       ? s.enabled
         ? '故障 · 仍使能'
         : '故障 · 未使能'
+      : guiding && !s.physical_teach?.active ? '等待停稳'
       : stopped ? '已停止 · 仍使能' : statusText[s.mode] || s.mode;
   $('mode').className = 'pill ' + (!s || s.errors?.length ? 'bad' : s.enabled ? 'ok' : '');
   $('command-state').textContent = !s ? '等待状态'
+    : guiding ? (s.physical_teach?.active ? '手动拖动中 · 松开后同步位置' : '等待停稳 · 同步当前位置')
     : s.motion?.kind === 'point' ? '定位中 · ' + s.motion.interpolation
     : ui.outsideControl && ui.info?.dashboard_writable ? '等待驱动就绪'
     : !writable ? '只读'
@@ -464,7 +523,7 @@ function refresh() {
     issues.push('反馈中断：无法确认停止或失能。请核实现场状态。');
   } else if (s) {
     if (s.stop_unconfirmed) issues.push('停止未确认' + (s.enabled ? '，驱动仍使能' : ''));
-    if (!s.stop_unconfirmed && !s.recovery_required) {
+    if (!guiding && !s.stop_unconfirmed && !s.recovery_required) {
       if (s.enable_issue) issues.push(s.enable_issue);
       else if (s.outside_workcell && !s.outside_command_limits?.length)
         issues.push('当前姿态超出上层指定的工作区，请核对现场范围。');
@@ -474,9 +533,15 @@ function refresh() {
         issues.push('驱动已使能，等待空闲和稳定反馈。');
     }
     if (s.robot_mode === 9 || s.controller_alarm) {
-      issues.push(s.controller_alarm?.message || '控制器报警 · 正在读取报警码');
-      issues.push(s.enabled ? '驱动仍使能，可请求失能。若控制器拒绝，请现场使用原厂软件处理。' :
-        '驱动未使能，请排除报警后再操作。');
+      issues.push(alarmText(s.controller_alarm));
+      if (s.controller_alarm?.groups?.[0]?.includes(18) && s.last_motion?.interpolation === 'MovL' &&
+          s.last_motion.id === s.last_fault?.motion_id) {
+        const driver = driverFailure(s);
+        const tip = extensionHint(driver?.start_positions, driver?.positions);
+        if (tip) issues.push(tip);
+      }
+      if (clearVisible) issues.push('确认静止并排除报警原因后，点击「清除故障」。');
+      else issues.push('请在 DobotStudio Pro 中核对并处理报警。');
     } else if (s.errors?.length) {
       const driver = driverFailure(s);
       const detail = driver?.error;
@@ -492,7 +557,7 @@ function refresh() {
     }
     if ((s.stop_unconfirmed || s.recovery_required) && s.robot_mode !== 9 && !s.controller_alarm) {
       issues.push(
-        ui.stoppable
+        clearVisible ? '确认机械臂静止并排除故障后，点击「清除故障」。' : ui.stoppable
           ? '先在现场确认静止并排除故障，再点「停止」恢复。' +
               (s.enabled ? '待确认后，点「失能」。' : '')
           : '请在现场核实静止并通过授权控制器恢复，本页只读。',
@@ -609,7 +674,8 @@ async function acceptState(s, transport) {
     calibration.initialize();
   } else if (reconnected && !ui.session.modeChange && !ui.stopping && !showRecoveredResult(s) && !ui.busy) {
     if (s.stop_unconfirmed || s.recovery_required || s.errors?.length)
-      report('反馈已恢复，控制器仍有故障，请核对停止状态', 'error');
+      report(ui.has('clear_fault') && ui.info.dashboard_writable ?
+        '反馈已恢复，请核对现场后点击「清除故障」' : '反馈已恢复，控制器仍有故障，请核对停止状态', 'error');
     else if (interrupted || s.motion || s.streaming)
       report('反馈已恢复，请核对运动结果及当前状态；未重发命令');
     else report('反馈已恢复 · ' + (s.enabled ? '驱动仍使能' : '未使能'));

@@ -12,6 +12,14 @@ class M1RosClient(RosRobotClient):
     # Do not expose its servo commands on the M1 client or its scoped copies.
     servo_joints = servo_pose = servo_twist = None
 
+    def clear_fault(self, *, review, confirmed):
+        """Confirm the fault snapshot shown to the operator; never resume motion."""
+        if confirmed is not True or not isinstance(review, dict) or not review:
+            raise ValueError("需要现场确认和当前故障信息")
+        return self._rpc(
+            "firmware_mode", dict(action="clear_fault", review=review, confirmed=True), timeout=6.0
+        )
+
     def preview_point(self, *, speed_j, positions=None, pose=None, frame="base", acc_j=None):
         """Review a joint endpoint or TCP pose, without submitting any motion."""
         if not self.server_instance:

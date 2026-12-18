@@ -13,6 +13,244 @@ browser_only = pytest.mark.skipif(
 )
 
 
+@browser_only
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_movl_limit_alarm_is_distinct_from_ik_failure_and_never_replayed(wide_dashboard):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    device.q = m.si([-0.697769, 4.121027, 127.524109, -32.467346])
+    wait(lambda: m.near(robot.query_state()["positions"], device.q))
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(6000)
+            page.goto(web.url)
+            page.locator("[data-motion=tcp]").click()
+            page.locator("#copy-pose").click()
+            page.locator("#cart-target-0").fill("270.026885")
+            page.locator("#cart-preview").click()
+            page.wait_for_function("()=>!document.querySelector('#execute-cart').disabled")
+            assert "0.26 mm" in page.locator("#tcp-summary").inner_text()
+            assert not any(port == 30003 for port, _ in device.log)
+            with page.expect_response("**/api/movel") as reply:
+                page.locator("#execute-cart").click()
+            motion = reply.value.json()["id"]
+            wait(lambda: device.mode == 7)
+            # The first independent alarm read can fail during a firmware stop.
+            device.dashboard_override["GetErrorID()"] = "invalid"
+            device.alarm_enabled = device.reject_stop = True
+            device.mode = 9
+            wait(lambda: robot.motion(motion)["status"] == "aborted")
+            device.dashboard_override["GetErrorID()"] = "[[18],[],[],[],[],[]]"
+            wait(lambda: robot.motion(motion).get("controller_alarm"))
+            page.wait_for_function(
+                "()=>document.querySelector('#warning').textContent.includes('目标位置触发关节限位')"
+            )
+            assert "0.26 mm" in page.locator("#warning").inner_text()
+            assert page.locator("#execute-cart").is_disabled()
+            assert robot.motion(motion)["controller_alarm"]["groups"][0] == [18]
+            assert sum(cmd.startswith("MovL(") for _, cmd in device.log) == 1
+            assert not any(
+                cmd.startswith(("JointMovJ(", "ClearError(", "Continue(")) for _, cmd in device.log
+            )
+        finally:
+            browser.close()
+            device.reject_stop = False
+            device.mode = 5
+            device.dashboard_override.clear()
+            wait(lambda: robot.query_state()["robot_mode"] == 5)
+            robot.stop()
+            robot.disable()
+
+
+@browser_only
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_dashboard_hand_guidance_discards_draft_and_tracks_release(wide_dashboard):
+    from playwright.sync_api import sync_playwright
+
+    device, robot, web = wide_dashboard
+    robot.enable()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.goto(web.url)
+            page.locator("#point-j1").fill("42")
+            page.locator("#point-preview").click()
+            page.wait_for_function("()=>!document.querySelector('#point-execute').disabled")
+            wire = list(device.log)
+            device.mode = 6
+            page.wait_for_function("()=>document.querySelector('#mode').textContent==='拖动中'")
+            assert page.locator("#point-execute").is_disabled()
+            assert page.locator("#enable").is_hidden()
+            assert page.locator("#warning").is_hidden()
+            device.q = m.si([-4, -62, 121, -32])
+            page.wait_for_function("()=>Number(document.querySelector('#point-j1').value)===-4")
+            device.mode = 5
+            page.wait_for_function(
+                "()=>document.querySelector('#command-state').textContent==='可发送运动指令'"
+            )
+            assert page.locator("#point-execute").is_disabled()
+            assert page.locator("#warning").is_hidden()
+            assert device.log == wire
+            page.locator("#point-j1").fill("-5")
+            with page.expect_response("**/api/point-preview") as response:
+                page.locator("#point-preview").click()
+            assert response.value.json()["start"] == pytest.approx(device.q)
+            page.locator("#disable").click()
+            wait(lambda: not robot.query_state()["enabled"])
+            assert sum(c == "DisableRobot()" for _, c in device.log) == 1
+            assert not any(port == 30003 for port, _ in device.log)
+        finally:
+            browser.close()
+            device.mode = 5
+            if robot.query_state()["enabled"]:
+                robot.stop()
+                robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_idle_hand_guidance_after_jtc_rebases_without_firmware_writes(wide_dashboard):
+    device, robot, web = wide_dashboard
+    robot.enable()
+    try:
+        first = robot.preview_point(positions=[0.15, 0.8, 0.12, 0.25], speed_j=10)
+        task = robot.submit_point(first)["motion"]
+        arrivals(device, robot, task, first)
+        before = robot.query_state()
+        assert before["ros2_control"]["claimed"]
+        old = robot.preview_point(positions=[0.2, 0.8, 0.12, 0.25], speed_j=10)
+        wire = list(device.log)
+        device.mode = 6
+        wait(lambda: (s := web.state())["mode"] == "drag" and not s["ros2_control"]["claimed"])
+        device.q = [-0.075, -1.093, 0.121, -0.567]
+        wait(lambda: m.near(robot.query_state()["positions"], device.q))
+        time.sleep(0.25)
+        dragging = robot.query_state()
+        assert dragging["physical_teach"]["active"] and not dragging["command_ready"]
+        assert not dragging["errors"] and not dragging["stop_unconfirmed"]
+        assert dragging["takeover_generation"] == before["takeover_generation"] + 1
+        with pytest.raises(RuntimeError):
+            robot.movej(first["positions"])
+        device.mode = 5
+        wait(lambda: robot.query_state()["command_ready"])
+        current = robot.query_state()
+        assert current["hardware_anchor"] == pytest.approx(device.q)
+        assert not current["physical_teach"]["pending"] and not current["errors"]
+        assert robot.motion(task["id"])["status"] == "succeeded"
+        assert robot.submit_point(old)["status"] == "rejected"
+        assert device.log == wire
+        # A second drag with no controller claimed must also invalidate
+        # the previous start. Idle mode alone is not evidence of a hold.
+        device.mode = 6
+        wait(lambda: robot.query_state()["physical_teach"]["active"])
+        device.target_override = device.q.copy()
+        device.q = [-0.2, -0.95, 0.14, -0.45]
+        device.mode = 5
+        wait(lambda: robot.query_state()["robot_mode"] == 5)
+        time.sleep(0.16)
+        assert not robot.query_state()["command_ready"]
+        device.target_override = None
+        wait(lambda: robot.query_state()["command_ready"])
+        released = robot.query_state()
+        assert released["takeover_generation"] == before["takeover_generation"] + 2
+        assert released["hardware_anchor"] == pytest.approx(device.q)
+        assert device.log == wire
+        target = device.q.copy()
+        target[2] += 0.001
+        move = robot.movej(target)
+        wait(lambda: device.mode == 7)
+        device.q = target
+        device.mode = 5
+        assert robot.wait(move, timeout=3)["status"] == "succeeded"
+        assert sum(c.startswith("JointMovJ(") for _, c in device.log) == 2
+        assert sum(c == "EnableRobot()" for _, c in device.log) == 1
+        commands = [cmd for _, cmd in device.log[len(wire) :]]
+        assert commands.count("ResetRobot()") == 1
+        assert commands.index("ResetRobot()") < commands.index("Sync()")
+        assert robot.query_state()["firmware_motion"]["post_drag_reset"]
+    finally:
+        device.target_override = None
+        device.mode = 5
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_drag_queue_reset_rejection_cannot_dispatch_motion(wide_dashboard):
+    device, robot, _ = wide_dashboard
+    robot.enable()
+    try:
+        device.mode = 6
+        wait(lambda: robot.query_state()["physical_teach"]["active"])
+        device.q = [0.2, 0.7, 0.12, 0.4]
+        device.mode = 5
+        wait(lambda: robot.query_state()["command_ready"])
+        review = robot.preview_point(positions=[0.23, 0.7, 0.12, 0.4], speed_j=10)
+        device.reject_stop = True
+        result = robot.wait_result(robot.submit_point(review), timeout=4)
+        assert result["status"] == "aborted"
+        assert any(cmd == "ResetRobot()" for _, cmd in device.log)
+        assert not any(port == 30003 for port, _ in device.log)
+        assert not robot.query_state()["command_ready"]
+    finally:
+        device.reject_stop = False
+        wait(lambda: (s := robot.query_state())["connected"] and not s["ros2_control"]["stopping"])
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_drag_ack_without_start_is_aborted_once_and_next_target_is_independent(wide_dashboard):
+    device, robot, web = wide_dashboard
+    robot.enable()
+    try:
+        device.mode = 6
+        wait(lambda: robot.query_state()["physical_teach"]["active"])
+        device.q = m.si([-50.991174, -0.028125, 186.565247, -32.467957])
+        device.mode = 5
+        wait(lambda: robot.query_state()["command_ready"])
+        assert not any(cmd == "ResetRobot()" for _, cmd in device.log)
+        device.ack_without_start = True
+        q = device.q.copy()
+        q[0] = m.si([14.942, 0, 0, 0])[0]
+        review = robot.preview_point(positions=q, speed_j=10, acc_j=5)
+        receipt = robot.submit_point(review)
+        result = robot.wait_result(receipt, timeout=13)
+        assert result["status"] == "aborted", result
+        assert "未观察到起动" in result["motion"]["error"]
+        assert result["motion"]["post_drag_reset"] and result["motion"]["no_start"]
+        wait(lambda: robot.query_state()["command_ready"])
+        state = robot.query_state()
+        fw = state["firmware_motion"]
+        assert fw["acknowledged"] and not fw["start_observed"] and fw["stop_confirmed"]
+        assert fw["post_drag_reset"] and fw["status"] == "aborted"
+        assert state["enabled"] and not state["errors"] and not state["stop_unconfirmed"]
+        assert not state["recovery_required"]
+        assert robot.submit_point(review)["status"] == "rejected"
+        commands = [cmd for _, cmd in device.log]
+        assert sum(cmd.startswith("JointMovJ(") for cmd in commands) == 1
+        assert commands.count("ResetRobot()") == 2
+        assert not any(cmd in ("Continue()", "ClearError()") for cmd in commands)
+        device.ack_without_start = False
+        next_goal = device.q.copy()
+        next_goal[2] += 0.002
+        next_review = robot.preview_point(positions=next_goal, speed_j=10)
+        new = robot.submit_point(next_review)
+        assert new["status"] == "accepted", new
+        arrivals(device, robot, new["motion"], next_review)
+        assert web.motion(receipt["motion_id"])["status"] == "aborted"
+        assert sum(cmd == "ResetRobot()" for _, cmd in device.log) == 2
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 2
+    finally:
+        robot.stop()
+        robot.disable()
+
+
 @pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
 def test_joint_speed_feedback_is_telemetry_not_a_motion_limit(wide_dashboard):
     device, robot, web = wide_dashboard

@@ -122,6 +122,7 @@
         <a href="#diagnostics" id="alarm-brief" title="查看报警和运行日志">诊断日志</a>
       </div>
       <div class="actions">
+        <button id="clear-fault" hidden disabled>清除故障</button>
         <button class="primary" id="enable" disabled>
           <svg><use href="#i-power" /></svg><span>使能仿真</span>
         </button>
@@ -556,6 +557,19 @@
         <div class="panel-foot"><span id="command-state">等待状态</span><span id="engine">—</span></div>
       </section>
     </main>
+    <dialog id="confirm-clear-fault">
+      <form method="dialog">
+        <h2>清除故障</h2>
+        <p id="clear-fault-detail"></p>
+        <p>将清除当前报警并核实停止状态。不会使能、继续运行或重发上次目标。清除后请核对实际使能状态。</p>
+        <label class="check"><input type="checkbox" id="clear-fault-check" />已确认机械臂静止，故障原因已排除</label>
+        <div class="row">
+          <button id="stop-during-clear" class="stop" type="button">停止</button>
+          <button value="cancel" autofocus>取消</button>
+          <button value="clear" id="accept-clear-fault" class="primary" disabled>确认清除</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="confirm-stop-reference">
       <form method="dialog">
         <h2>采用实测停点</h2>

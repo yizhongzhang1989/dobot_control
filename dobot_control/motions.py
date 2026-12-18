@@ -580,6 +580,20 @@ class Motions(JogControl):
                 if now - self._dispatched > 0.5:
                     raise RuntimeError("Firmware motion identity mismatch")
                 return
+            if "start_observed" in task:
+                self.active.update(
+                    start_observed=task["start_observed"],
+                    post_drag_reset=task.get("post_drag_reset", False),
+                    queue_running_at_send=task["queue_running_at_send"],
+                )
+            if task.get("no_start"):
+                # ACK is not execution. Stop and verify a cleared queue; never
+                # repeat the goal or reuse the old controller reference.
+                self.active.update(firmware_status="aborted", no_start=True)
+                self._hold(task["error"], failed=True)
+                if not self.stopping.is_set():
+                    self._stop_latched = False
+                return
             # Never infer physical progress from the firmware deadline. Use
             # the most significant axis in units of its arrival tolerance.
             axis = max(range(4), key=lambda i: abs(self._goal[i] - self._origin[i]) / m.TOL[i])

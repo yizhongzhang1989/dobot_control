@@ -44,6 +44,9 @@ __all__ = [
 _PENDING = ("prepared", "preflight", "running", "tracking")
 _REST_RANGE = m.REST_RANGE
 _SETTLE_MS = 120
+# A verified idle, acknowledged but unstarted endpoint can be stopped via
+# the normal application stop path. Bound the handoff even if the app dies.
+_IDLE_STOP_GRACE = 0.3
 
 
 class _AwaitMeasurement(RuntimeError):
@@ -85,6 +88,8 @@ class Backend:
         self.last_disable = None
         self._released = False
         self._attach_rest = None
+        self._manual = False
+        self._reset_drag_source = None
         self.workspace_spec = config.get("workspace")
         self.point_allowed = config.get("point_motion", False)
         self.jog_allowed = config.get("native_jog", False)
@@ -102,6 +107,8 @@ class Backend:
         self.stroke_index = 0
         self._stop_proof = None
         self._alarm_disable_id = None
+        self._cleared_alarm_id = None
+        self._alarm_review = None
         self._interrupted_move = None
         self._verified_hold = None
         self._stop_candidate = None
@@ -327,8 +334,13 @@ class Backend:
                 raise RuntimeError("wait for simulated joints to settle")
             self.rate_limits = limits
             return
+        key = self.key
+        alarm_state = None
+        if changes.get(admission.TICKET) and changes[admission.TICKET][0] == admission.CLEAR_ERROR:
+            alarm_state = self.device.read()
+            key = admission.alarm_key(key, admission.fault_context(alarm_state))
         op, identifier, expires, target, generation, acc_j = admission.verify(
-            changes, self.key, self._epoch
+            changes, key, self._epoch
         )
         if op in (admission.UPDATE, admission.RELEASE):
             if (
@@ -342,11 +354,24 @@ class Backend:
             return
         if self._task["status"] in _PENDING:
             raise RuntimeError("single-flight hardware already busy")
-        s = self.device.read()
+        s = alarm_state if alarm_state is not None else self.device.read()
+        if self._manual and op not in admission.RECOVERY_OPS:
+            raise RuntimeError("手动拖动中，请松开并等待停稳")
+        if (
+            (op in admission.MOVES or op in admission.JOG)
+            and self.armed
+            and self._source != (s["feedback_generation"], s["takeover_generation"])
+        ):
+            raise RuntimeError("设备连接或手动操作状态已变化，请重新核对起点")
         if op in admission.RECOVERY_OPS and self.armed:
             raise RuntimeError("Use normal stop while armed")
         if op == admission.ALARM_DISABLE and (s["robot_mode"] != 9 or not s["enabled"]):
             raise RuntimeError("报警状态已变化，请核对使能状态")
+        if op == admission.CLEAR_ERROR:
+            context = admission.fault_context(s)
+            if s["robot_mode"] != 9 or not any(context["groups"] or []):
+                raise RuntimeError("未检测到可核对的控制器报警")
+            self._alarm_review = context
         if op == admission.ADOPT_STOP:
             if (
                 not self._candidate_valid(s)
@@ -579,9 +604,45 @@ class Backend:
         if capture is not None and capture.ticket == self._task["id"]:
             self._task["measured_speeds"] = capture.snapshot
 
-    def _monitor(self, s):
-        if self._source != (s["feedback_generation"], s["takeover_generation"]):
+    def _manual_drag(self, s):
+        """Yield an idle powered session to hand guidance. Never send a hold pose."""
+        if (
+            self.stroke
+            or self.native_jog
+            or self._task["status"] in _PENDING
+            or self.device.last_non_drag > self._source[1]
+            or not s["enabled"]
+            or s["errors"]
+            or s["paused"]
+            or s["jog"]
+            or s["robot_mode"] not in (5, 6)
+            or self.fault
+            or self.unconfirmed
+        ):
             raise RuntimeError("hardware connection or physical authority changed")
+        if not self._manual:
+            self._manual = True
+            self._epoch = secrets.randbits(48) + 1
+            self._permit = self._stop_candidate = self._verified_hold = None
+            self._attach_rest = None
+            if self._input != "waiting":
+                self._input = "teaching"
+        # The application releases a previously selected controller. Do not
+        # accept its stale setpoint or issue a firmware command during handover.
+        if self._input == "teaching" or not self._stationary_samples(s):
+            return
+        reference = m.measured(s["positions"])
+        if self.workspace and not self.workspace.containing(reference):
+            return
+        self._source = (s["feedback_generation"], s["takeover_generation"])
+        self.reference = reference
+        self.anchor = reference.copy()
+        self._manual = False
+        self._attach_rest = None
+
+    def _monitor(self, s):
+        if self._source[0] != s["feedback_generation"]:
+            raise RuntimeError("hardware connection changed")
         if s["feedback_clock"]["freeze_faults"] != self._armed_freeze_faults:
             # Catch a threshold crossing between two manager reads, even when
             # the first advancing frame has already arrived.
@@ -589,6 +650,9 @@ class Backend:
                 self.device.wide_fault = WIDE_FREEZE
                 raise RuntimeError(WIDE_FREEZE)
             raise RuntimeError("source_timestamp_frozen over 500 ms")
+        if self._manual or self._source[1] != s["takeover_generation"]:
+            self._manual_drag(s)
+            return
         if self.native_jog is not None:
             if self.native_jog.monitor(s):
                 self.anchor = m.measured(self.native_jog.sent)
@@ -631,8 +695,30 @@ class Backend:
             if status in ("prepared", "preflight") and now >= self._expires:
                 raise RuntimeError("single-use endpoint expired")
             return
-        if s["robot_mode"] not in (5, 7) or now >= self._deadline:
-            raise RuntimeError("firmware deadline or mode changed")
+        if s["robot_mode"] not in (5, 7):
+            raise RuntimeError(f"运动期间控制器模式改变：RobotMode={s['robot_mode']}")
+        task = self._task
+        if not task["start_observed"] and (
+            s["robot_mode"] == 7
+            or s["running"]
+            or not m.near(s["positions"], self._start_q)
+            or not m.near(s["target_positions"], self._start_q)
+        ):
+            task["start_observed"] = True
+        if now >= self._deadline:
+            if (
+                task["acknowledged"]
+                and not self.stroke
+                and not task["start_observed"]
+                and idle(s)
+                and not s["feedback_frozen"]
+                and s["feedback_age"] < 0.12
+            ):
+                task.update(no_start=True, error="固件已应答，但未观察到起动，目标未到达")
+                if now < self._deadline + _IDLE_STOP_GRACE:
+                    return
+                raise RuntimeError(task["error"])
+            raise RuntimeError(f"运动到位超时：RobotMode={s['robot_mode']}，未确认停稳")
         if not self._task["acknowledged"]:
             reply = self._exchange.reply
             if reply is None:
@@ -685,6 +771,9 @@ class Backend:
                 self.unconfirmed = True
         self.fault = str(reason)
         if self._task["status"] in _PENDING:
+            if self.data.get("robot_mode") == 9:
+                self._task["alarm_sample_ms"] = self.data["timestamp_ms"]
+                self._task["alarm_generation"] = self.data["feedback_generation"]
             capture = self.device.motion_speeds if self.device else None
             if (
                 capture
@@ -731,6 +820,16 @@ class Backend:
             and not self.unconfirmed
             and not self.device.interrupted
             and self._task["status"] not in _PENDING
+        )
+        if not eligible:
+            if not self._manual:
+                self._attach_rest = None
+            return False
+        return self._stationary_samples(s)
+
+    def _stationary_samples(self, s):
+        eligible = (
+            s["enabled"]
             and s.get("connected", True)
             and s["feedback_age"] < 0.12
             and (s["feedback_clock"].get("device_delta_ms") or 0) > 0
@@ -754,7 +853,7 @@ class Backend:
         if rest is None or source != rest[0] or not m.near(s["positions"], rest[2], _REST_RANGE):
             self._attach_rest = (source, s["timestamp_ms"], s["positions"].copy())
             return False
-        return s["timestamp_ms"] - rest[1] >= 120
+        return s["timestamp_ms"] - rest[1] >= _SETTLE_MS
 
     def read(self):
         if self.closed:
@@ -821,6 +920,7 @@ class Backend:
             firmware_epoch=self._epoch,
             firmware_input=self._input,
             alarm_disable_id=self._alarm_disable_id,
+            cleared_alarm_id=self._cleared_alarm_id,
             vertical_stroke=self.stroke.snapshot() if self.stroke else None,
             wide_motion=self.wide_allowed,
             point_motion=self.point_allowed,
@@ -837,7 +937,7 @@ class Backend:
             stop_unconfirmed=self.unconfirmed,
             recovery_required=bool(self.fault),
             physical_teach=dict(
-                active=teaching, pending=False, generation=data.get("takeover_generation", 0)
+                active=teaching, pending=self._manual, generation=data.get("takeover_generation", 0)
             ),
             freedrive=dict(available=False, active=False, confirmed=False),
         )
@@ -986,8 +1086,27 @@ class Backend:
             self.unconfirmed = True
             raise
 
+    def _reset_after_drag(self, task, expires):
+        """Fence the firmware queue once, only for a new signed endpoint."""
+        source = self._admission_source
+        if source != self.device.last_drag_source or source == self._reset_drag_source:
+            return
+
+        def guard():
+            if self._task is not task or task["status"] != "preflight" or self.closed:
+                raise RuntimeError("拖动后定位已取消")
+            self._before_send()
+
+        self.device.preflight()
+        guard()
+        self.device.dashboard("ResetRobot", send_before=expires, guard=guard)
+        guard()
+        self._reset_drag_source = source
+        task["post_drag_reset"] = True
+
     def _prepare(self, task, expires):
         try:
+            self._reset_after_drag(task, expires)
             if self.stroke:
                 command = self.device.prepare_vertical(
                     self.stroke, task["positions"], self.stroke_index
@@ -1051,6 +1170,8 @@ class Backend:
             raise RuntimeError("M1 Pro command gate is closed")
         if self.sim:
             self.reference = m.checked(target)
+            return
+        if self._manual:
             return
         if self._input == "waiting":
             # ros2_control seeds each newly claimed command interface with an
@@ -1138,7 +1259,13 @@ class Backend:
             )
             self._deadline = time.monotonic() + duration
             self._settled = None
-            task.update(status="running", acknowledged=False)
+            task.update(
+                status="running",
+                acknowledged=False,
+                start_observed=False,
+                start_positions=self._start_q.copy(),
+                queue_running_at_send=s["queue_running"],
+            )
         except (RuntimeError, OSError, ValueError) as exc:
             self._failure(exc)
             self.device.motion_speeds = None
@@ -1153,23 +1280,22 @@ class Backend:
             self.stop()
         self.reference = self.q.copy()
 
-    def _disable_in_alarm(self, deadline):
-        """A confirmed power-off does not acknowledge or clear a controller alarm."""
-
+    def _stationary_alarm(self, deadline, *, clearing=False):
         def guard():
             if self._cancel_epoch != _generation() or time.monotonic() >= deadline:
-                raise RuntimeError("报警失能请求已失效")
+                raise RuntimeError("报警处理请求已失效")
             s = self.device.stop_evidence(self._admission_source)
             if (
                 s["robot_mode"] != 9
-                or not s["enabled"]
+                or s["enabled"] != self._admission_enabled
+                or (clearing and admission.fault_context(s) != self._alarm_review)
                 or s["feedback_frozen"]
                 or s["feedback_age"] >= 0.12
                 or s["running"]
                 or s["paused"]
                 or not m.near(s["positions"], self._admission_position, _REST_RANGE)
             ):
-                raise RuntimeError("未确认报警中的设备已静止，无法失能")
+                raise RuntimeError("报警状态变化或未确认设备静止")
             return s
 
         first = guard()
@@ -1177,6 +1303,23 @@ class Backend:
         # An isolated noisy velocity sample must not prevent power-off.
         while guard()["timestamp_ms"] - first["timestamp_ms"] < _SETTLE_MS:
             time.sleep(0.008)
+        return guard
+
+    def _clear_alarm(self, deadline):
+        guard = self._stationary_alarm(deadline, clearing=True)
+        host = self.device.host
+        if (
+            protocol.mode_query(host) != 9
+            or protocol.read_alarm(host)["groups"] != self._alarm_review["groups"]
+        ):
+            raise RuntimeError("控制器报警已变化，请重新核对")
+        # ClearError is not a queue fence. Never issue Continue or replay the
+        # interrupted goal. The enclosing stop must still clear the queue.
+        protocol.request(host, 29999, "ClearError()", send_before=deadline, guard=guard)
+
+    def _disable_in_alarm(self, deadline):
+        """A confirmed power-off does not acknowledge or clear a controller alarm."""
+        guard = self._stationary_alarm(deadline)
         stopped = self.device.dashboard("DisableRobot", send_before=deadline, guard=guard)
         if self._admission_source != (
             stopped["feedback_generation"],
@@ -1203,6 +1346,7 @@ class Backend:
 
     def stop(self):
         self._stop_proof = None
+        self._manual = False
         self._verified_hold = self._stop_candidate = None
         if self.closed:
             raise RuntimeError("M1 Pro is closed")
@@ -1217,6 +1361,12 @@ class Backend:
         self._input = "waiting"
         permit, self._permit = self._permit, None
         pending_at_stop = self._task["status"] in _PENDING
+        no_start = (
+            pending_at_stop and self._task.get("no_start") and not self._task.get("start_observed")
+        )
+        if no_start:
+            self._finish_meter()
+            self._task["status"] = "aborted"
         jog = self.native_jog
         self._cancel_exchange()
         wide_move = self.device.wide_move if self.device else None
@@ -1231,14 +1381,14 @@ class Backend:
         if permit and permit[0] == admission.ALARM_DISABLE:
             self._disable_in_alarm(permit[1])
             return
-        recovering = bool(permit and permit[0] == admission.RECOVER)
+        clearing = bool(permit and permit[0] == admission.CLEAR_ERROR)
+        recovering = clearing or bool(permit and permit[0] == admission.RECOVER)
         if recovering:
             if time.monotonic() >= permit[1]:
                 raise RuntimeError("Stop recovery authorization expired")
             self._recovery_guard()
-        if self.unconfirmed and not self.armed:
-            if not permit or permit[0] != admission.RECOVER or time.monotonic() >= permit[1]:
-                raise RuntimeError("explicit stop recovery authorization required")
+        if self.unconfirmed and not self.armed and not recovering:
+            raise RuntimeError("explicit stop recovery authorization required")
         if not (
             recovering or self.armed or self.unconfirmed or self.device.interrupted or self.fault
         ):
@@ -1250,7 +1400,9 @@ class Backend:
         try:
             ownership = self._admission_source if recovering or self.unconfirmed else self._source
             self.device.stop_evidence(ownership)
-            if recovering and idle(self._recovery_guard()):
+            if clearing:
+                self._clear_alarm(permit[1])
+            elif recovering and idle(self._recovery_guard()):
                 self.device.preflight()
             stopped = self.device.dashboard(
                 "ResetRobot",
@@ -1260,6 +1412,20 @@ class Backend:
                 else lambda: self.device.stop_evidence(ownership),
             )
             self.device.stop_evidence(ownership)
+            if clearing:
+                alarm = protocol.read_alarm(self.device.host)
+                if any(alarm["groups"]):
+                    raise RuntimeError(alarm["message"])
+                current = self._recovery_guard()
+                if (
+                    protocol.mode_query(self.device.host) != stopped["robot_mode"]
+                    or not idle(current)
+                    or current["robot_mode"] != stopped["robot_mode"]
+                    or (current["enabled"] and not self._admission_enabled)
+                    or not m.near(current["positions"], stopped["positions"])
+                ):
+                    raise RuntimeError("未确认清除后的驱动和停止状态")
+                self._cleared_alarm_id = self._admission_id
             if jog and jog.started is not None and not jog.done.is_set():
                 raise RuntimeError("点动停止线程未结束")
             if (
@@ -1277,6 +1443,9 @@ class Backend:
             self.device.mark_control(False)
             self.unconfirmed = False
             self.fault = ""
+            if no_start:
+                self._task["stop_confirmed"] = True
+                self._released = True
             if recovering:
                 self._stop_proof = (ownership, stopped["timestamp_ms"], stopped["positions"])
         except (RuntimeError, OSError, ValueError) as exc:

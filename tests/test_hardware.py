@@ -356,6 +356,37 @@ def test_initial_shutdown_cannot_stop_someone_elses_enabled_device(device):
     assert not device.log
 
 
+def test_target_joint_limit_message_is_specific_to_controller_group(device):
+    device.dashboard_override["GetErrorID()"] = "[[18],[],[],[],[],[]]"
+    alarm = protocol.read_alarm("127.0.0.1")
+    assert "目标位置触发关节限位" in alarm["message"] and "J1" not in alarm["message"]
+    device.dashboard_override["GetErrorID()"] = "[[],[18],[],[],[],[]]"
+    assert protocol.read_alarm("127.0.0.1")["message"] == "伺服 1报警 18"
+
+
+def test_clear_ticket_cannot_clear_a_new_alarm_episode(device, monkeypatch):
+    # Change the episode between ROS signing and driver acceptance, keeping
+    # the same connection, power, error code and hardware challenge.
+    device.mode = 9
+    device.dashboard_override["GetErrorID()"] = "[[18],[],[],[],[],[]]"
+    staged = {}
+    monkeypatch.setattr(admission, "_send", lambda _, changes: staged.update(changes))
+    with closing(backend()) as c:
+        wait(lambda: (c.read().get("controller_alarm") or {}).get("groups"))
+        original = c.read()
+        admission.authorize_clear_error(c, original, admission.cancel_generation())
+        device.mode = 4
+        wait(lambda: c.read()["robot_mode"] == 4)
+        device.mode = 9
+        wait(lambda: (c.read().get("controller_alarm") or {}).get("groups"))
+        current = c.read()
+        assert current["firmware_epoch"] == original["firmware_epoch"]
+        assert current["controller_alarm"]["since_ms"] != original["controller_alarm"]["since_ms"]
+        with pytest.raises(RuntimeError, match="invalid or expired"):
+            c.configure_stop_recovery(staged)
+        assert all(cmd == "GetErrorID()" for _, cmd in device.log)
+
+
 def test_controller_alarm_is_not_a_recoverable_target_rejection(device):
     with closing(backend()) as c:
         enable(c)
@@ -711,6 +742,38 @@ def test_disable_failure_persists_until_a_confirmed_recovery(device):
         authorize(c, admission.DISABLE)
         c.enable(False)
         assert not c.read()["enabled"] and not c.device.interrupted
+
+
+def test_motion_that_started_and_stalled_is_not_an_idle_rejection(device):
+    with closing(backend()) as c:
+        enable(c)
+        submit(c, [0.1, 0.6, 0.104, 0.2])
+        wait(lambda: c.read()["firmware_motion"]["start_observed"])
+        device.mode = 5
+        wait(lambda: c.read()["robot_mode"] == 5)
+        c._deadline = time.monotonic() - 0.01
+        state = c.read()
+        assert state["recovery_required"]
+        assert state["firmware_motion"]["status"] == "aborted"
+        assert "运动到位超时" in state["firmware_motion"]["error"]
+        assert not state["firmware_motion"].get("no_start")
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
+
+
+def test_unstarted_endpoint_requires_a_confirmed_stop_even_if_application_stalls(device):
+    with closing(backend()) as c:
+        enable(c)
+        device.ack_without_start = True
+        submit(c, [0.1, 0.6, 0.104, 0.2])
+        c._deadline = time.monotonic() - 0.01
+        state = c.read()
+        assert state["firmware_motion"]["no_start"]
+        assert not state["firmware_motion"].get("stop_confirmed")
+        c._deadline -= 1
+        state = c.read()
+        assert state["recovery_required"] and not state["command_ready"]
+        assert "未观察到起动" in state["firmware_motion"]["error"]
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
 
 
 def test_delayed_ack_never_blocks_feedback_and_cannot_succeed_early(device):

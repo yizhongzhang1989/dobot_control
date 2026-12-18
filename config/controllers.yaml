@@ -17,6 +17,7 @@ controllers:
       - shared_commands
       - enable
       - disable
+      - clear_fault
       - stop
       - movej
       - movel

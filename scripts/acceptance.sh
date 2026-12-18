@@ -39,7 +39,7 @@ finally:
 PY
 bash scripts/test.sh
 integration=(
-    tests/dds_manager.py tests/dds_jtc.py tests/dds_point.py
+    tests/dds_manager.py tests/dds_jtc.py tests/dds_point.py tests/dds_clear_fault.py
     tests/dds_motion.py tests/dds.py tests/calibration_dds.py
 )
 if [[ "$ROBOT_TEST_BROWSER" == 1 ]]; then

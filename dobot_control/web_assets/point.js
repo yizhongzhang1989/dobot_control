@@ -4,6 +4,7 @@ import {
   axisLabels,
   cartLabels,
   elem,
+  extensionHint,
   factors,
   fixed,
   native,
@@ -153,6 +154,10 @@ export function setupPoint(ui, cart, preview) {
     const acc = plan.acc_j == null ? '' : ' · 加速度 ' + plan.acc_j + '%';
     summary.append(elem('strong', expected + ' · 速度 ' + plan.speed_j + '%' + acc));
     summary.append(elem('div', '终点  ' + joints(plan.positions)));
+    if (kind === 'tcp') {
+      const tip = extensionHint(plan.start, plan.positions);
+      if (tip) summary.append(elem('div', tip, 'hint'));
+    }
     // Draw the path locally. Only the reviewed goal ID is submitted.
     const path = plan.path ?? Array.from({ length: 17 }, (_, k) =>
       plan.start.map((v, i) => v + ((plan.positions[i] - v) * k) / 16));

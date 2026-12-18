@@ -14,6 +14,7 @@ import {
   faultSummary,
   frozenAtFault,
   driverFailure,
+  alarmText,
 } from './common.js';
 
 export function setupInspector(ui) {
@@ -230,7 +231,7 @@ export function setupInspector(ui) {
       ['指令门', s ? (s.command_ready ? '已开放' : '关闭') : null],
       ['当前运动', s?.motion ? s.motion.kind + ' · ' + fixed((s.motion.progress || 0) * 100, 0) + '%' : '无'],
       ['恢复要求', s?.stop_unconfirmed ? '停止未确认' : s?.recovery_required ? '需显式停止' : '无'],
-      ['控制器报警', s?.controller_alarm?.message || (s?.robot_mode === 9 ? '等待报警码' : '无')],
+      ['控制器报警', s?.controller_alarm || s?.robot_mode === 9 ? alarmText(s?.controller_alarm) : '无'],
     ];
     const reading = (v, unit, places = 1) => (Number.isFinite(v) ? fixed(v, places) + ' ' + unit : null);
     if (info?.backend === 'hardware')
@@ -342,6 +343,7 @@ export function setupInspector(ui) {
       $('fault-values').append(
         elem('h3', '上次故障'),
         details([
+          ...(fault.controller_alarm ? [['故障报警', alarmText(fault.controller_alarm)]] : []),
           ...(driver?.error ? [['驱动中止原因', faultSummary(driver.error)]] : []),
           ...(repeated ? [
             ['首次重复时间戳', repeated.source_ms + ' ms'],

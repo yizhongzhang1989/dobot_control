@@ -509,7 +509,7 @@ def test_observe_original_motion_after_display_disconnect(wide_dashboard, tmp_pa
                 page.locator("#wide-execute").click()
             assert reply.value.ok
             task = reply.value.json()
-            wait(lambda: device.mode == 7)
+            wait_for_dispatch(device, robot, task)
             page.wait_for_function(
                 "()=>document.querySelector('#connection').textContent==='反馈中断'"
             )
@@ -526,7 +526,18 @@ def test_observe_original_motion_after_display_disconnect(wide_dashboard, tmp_pa
             else:
                 robot.stop()
             expected = "succeeded" if complete else "cancelled"
-            wait(lambda: robot.motion(task["id"])["status"] == expected, timeout=5)
+            result = robot.wait_result(task, timeout=5)
+            if result["status"] != expected:
+                snapshot = robot.query_state()
+                evidence = dict(
+                    result=result,
+                    fault=snapshot["last_fault"],
+                    firmware=snapshot["firmware_motion"],
+                    errors=snapshot["errors"],
+                    events=snapshot["events"],
+                )
+                (tmp_path / "outage.json").write_text(json.dumps(evidence, ensure_ascii=False))
+                pytest.fail(f"Expected {expected}, received {result['status']}: {result['error']}")
             page.wait_for_function(
                 """expected=>{
                 const raw=document.querySelector('#raw-motion-trace').textContent;
@@ -583,3 +594,6 @@ def test_observe_original_motion_after_display_disconnect(wide_dashboard, tmp_pa
             assert robot.motion(task["id"])["status"] == expected
         finally:
             browser.close()
+            if robot.query_state()["enabled"]:
+                robot.stop()
+                robot.disable()

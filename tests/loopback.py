@@ -23,7 +23,8 @@ def packet(q, mode=4):
     struct.pack_into("<QQ", b, 24, mode, time.monotonic_ns() // 1000000)
     struct.pack_into("<Q", b, 48, 0x0123456789ABCDEF)
     b[1031] = 4
-    b[1026] = int(mode in (5, 7, 11))
+    b[1026] = int(mode in (5, 6, 7, 11))
+    b[1027] = int(mode == 6)
     b[1030] = int(mode == 11)
     b[1008] = int(q[1] > 0)
     b[1019] = b[1021] = 50
@@ -52,6 +53,8 @@ class Device:
         self.disable_wrist_shift = 0.0
         self.enable_shift = [0.0] * 4
         self.reject_stop = False
+        self.reject_clear = False
+        self.keep_alarm_on_clear = False
         self.reject_disable = False
         self.alarm_on_enable = False
         self.alarm_enabled = False
@@ -60,6 +63,7 @@ class Device:
         self.reject_query = False
         self.echo_bad = False
         self.motion_delay = 0.0
+        self.ack_without_start = False
         self.jog_reply = True
         self.jog_stop_reply = True
         self.defer_jog_reply = False
@@ -171,10 +175,16 @@ class Device:
                             self.q[3] += self.disable_wrist_shift
                             self.alarm_enabled = False
                             self.mode = 9 if self.keep_alarm_on_disable else 4
+                    elif cmd == "ClearError()":
+                        if self.reject_clear:
+                            error = -1
+                        elif not self.keep_alarm_on_clear:
+                            self.mode = 5 if self.alarm_enabled else 4
+                            self.dashboard_override.pop("GetErrorID()", None)
                     elif cmd == "ResetRobot()":
                         if self.reject_stop:
                             error = -1
-                        else:
+                        elif self.mode != 4 and not (self.keep_alarm_on_clear and self.mode == 9):
                             self.mode = 5
                     elif cmd.startswith("PositiveSolution("):
                         args = [float(v) for v in cmd.split("(")[1].split(",")[:4]]
@@ -208,7 +218,8 @@ class Device:
                         if not self.jog_reply:
                             continue
                     elif cmd.startswith(("JointMovJ(", "MovL(")):
-                        self.mode = 7
+                        if not self.ack_without_start:
+                            self.mode = 7
                         if self.vertical_fixture:
                             goal = m.si([float(v) for v in cmd.split("(")[1].split(",")[:4]])
                             self.ramp = self.q.copy(), goal, time.monotonic()

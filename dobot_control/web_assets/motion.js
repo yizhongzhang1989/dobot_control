@@ -441,7 +441,7 @@ export function setupMotion(ui) {
     }
     const rev = [
       s.instance_id, s.frames?.revision, s.feedback_generation, s.last_adoption?.adopted_ms,
-      s.external_power, s.takeover_generation,
+      s.external_power, s.takeover_generation, s.physical_teach?.active, s.physical_teach?.pending,
       ...(physical() ? [ui.session.generation, s.enabled, s.ros2_control?.armed] : []),
     ].join(':');
     if (rev !== revision) {
@@ -451,6 +451,7 @@ export function setupMotion(ui) {
       points.length = 0;
       buildRows();
       syncJoints();
+      if (point.enabled() && s.positions?.length === 4) point.sync();
       syncPose();
       fill(via, null);
       renderPoints();

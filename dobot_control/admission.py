@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import json
 import math
 import os
 import secrets
@@ -19,7 +20,8 @@ ENABLE, DISABLE, MOVE, RECOVER = 1, 2, 3, 4
 ADOPT_STOP = 5
 ATTACH = 6  # Bind an already powered, stationary device. Never powers it on.
 ALARM_DISABLE = 7  # One power-off only; never accepted as an enable or a move.
-RECOVERY_OPS = (RECOVER, ALARM_DISABLE)
+CLEAR_ERROR = 8  # Operator-confirmed alarm recovery, followed by a verified stop.
+RECOVERY_OPS = (RECOVER, ALARM_DISABLE, CLEAR_ERROR)
 # The signed operation binds both the joint and its exact requested ratio.
 # The driver checks the direction-specific cap again against fresh feedback.
 WIDE = {
@@ -75,6 +77,24 @@ def cancel_generation():
     if not path:
         raise RuntimeError("missing controller launch cancellation channel")
     return os.stat(path, follow_symlinks=False).st_size
+
+
+def fault_context(state):
+    alarm = state.get("controller_alarm") or {}
+    return dict(
+        feedback_generation=state.get("feedback_generation"),
+        takeover_generation=state.get("takeover_generation"),
+        robot_mode=state.get("robot_mode"),
+        enabled=state.get("enabled"),
+        alarm_since=alarm.get("since_ms"),
+        groups=alarm.get("groups"),
+    )
+
+
+def alarm_key(key, context):
+    """Scope a clear ticket to the exact alarm reviewed by the operator."""
+    encoded = json.dumps(context, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hmac.digest(key, b"m1-clear-alarm:" + encoded.encode("utf-8"), "sha256")
 
 
 def cancel_pending(transport=None):
@@ -206,6 +226,10 @@ def _authorize(
         or source != (state.get("feedback_generation"), state.get("takeover_generation"))
     ):
         raise RuntimeError("报警或设备状态已改变，请核对当前状态")
+    if operation == CLEAR_ERROR:
+        if state.get("robot_mode") != 9 or source != fault_context(state):
+            raise RuntimeError("报警或设备状态已改变，请重新确认")
+        key = alarm_key(key, source)
     epoch = state["firmware_epoch"]
     if acc_j is not None:
         operation += ACC_STRIDE * wide.acceleration(acc_j, None)
@@ -278,6 +302,12 @@ def authorize_attach(transport, snapshot, cancel_epoch):
 def authorize_recovery(transport):
     """Explicit acknowledgement before clearing an interrupted session."""
     return _authorize(transport, RECOVER, [0.0] * 4)
+
+
+def authorize_clear_error(transport, state, cancel_epoch):
+    return _authorize(
+        transport, CLEAR_ERROR, [0.0] * 4, source=fault_context(state), cancel_epoch=cancel_epoch
+    )
 
 
 def authorize_alarm_disable(transport, state):

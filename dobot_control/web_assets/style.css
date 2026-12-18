@@ -479,6 +479,12 @@ header {
 .actions button {
   height: 39px;
 }
+#clear-fault {
+  color: #85480b;
+  background: #fff5df;
+  border-color: #e9ba72;
+}
+#clear-fault:enabled:hover { background: #ffeac1; }
 main {
   margin-left: var(--rail);
   height: calc(100dvh - var(--header));

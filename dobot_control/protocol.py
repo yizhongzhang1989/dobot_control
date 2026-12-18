@@ -264,7 +264,9 @@ def read_alarm(host):
     notes = []
     for i, group in enumerate(groups):
         for code in group:
-            if i == 0 and 64 <= code <= 71:
+            if i == 0 and code == 18:
+                notes.append("控制器报警 18：目标位置触发关节限位，请重新选取运动点位")
+            elif i == 0 and 64 <= code <= 71:
                 joint = (code - 64) // 2 + 1
                 sign, reverse = ("负", "+") if code % 2 else ("正", "-")
                 notes.append(

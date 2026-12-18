@@ -14,6 +14,7 @@ ROUTES = {
     "enable": "enable",
     "disable": "disable",
     "stop": "stop",
+    "clear-fault": "clear_fault",
     "control/adopt-stop": "hold_reference",
     "movej": "movej",
     "wide-joint": "wide_joint",
@@ -109,6 +110,12 @@ def create_app(robot, *, allow_motion=False):
                 raise PermissionError("Dashboard is read-only")
             if operation != "stop" and info["instance_id"] != _feedback(client)["instance_id"]:
                 raise RuntimeError("ROS state and control instance differ")
+            if operation == "clear_fault":
+                if "clear_fault" not in info["capabilities"] or info["backend"] != "hardware":
+                    raise PermissionError("当前控制器不支持清除故障")
+                if set(payload) != {"review", "confirmed"} or payload["confirmed"] is not True:
+                    raise ValueError("需要核对故障并确认现场已静止")
+                return client.clear_fault(**payload)
             if operation == "enable":
                 confirmed = payload.pop("workspace_confirmed", False)
                 if info["backend"] == "hardware" and confirmed is not True:

@@ -126,6 +126,8 @@ class Controller(Motions, Configuration):
                 ]
             if self.hardware and self.writable and not self.stroke:
                 capabilities.append("joint_acceleration")
+            if self.hardware and self.writable:
+                capabilities.append("clear_fault")
             if self.wide_allowed:
                 capabilities.extend(["wide_joint", "wide_joint_speed", "adopt_verified_stop"])
             if self.point_allowed:
@@ -284,6 +286,8 @@ class Controller(Motions, Configuration):
                 if not lo <= v <= hi
             ]
             graph = s.get("ros2_control", {})
+            teach = s.get("physical_teach") or {}
+            guiding = teach.get("active") or teach.get("pending")
             enable_issue = "" if self.armed else self._enable_issue(s, frames)
             available = (
                 self.writable
@@ -292,6 +296,7 @@ class Controller(Motions, Configuration):
                 and not s["errors"]
                 and not self.active
                 and not self.stopping.is_set()
+                and not guiding
             )
             ready = bool(available and self.armed and s.get("command_ready"))
             attach = bool(
@@ -329,6 +334,8 @@ class Controller(Motions, Configuration):
                 mode = self.jog_session["kind"]
             elif s["errors"] or self.fault:
                 mode = "fault"
+            elif teach.get("pending") or s.get("drag"):
+                mode = "drag"
             errors = list(s["errors"])
             if self.fault and self.fault not in errors:
                 errors.append(self.fault)
@@ -381,6 +388,21 @@ class Controller(Motions, Configuration):
                 s["wide_joint"]["held_tcp_pose"] = self.model.fk(s["wide_joint"]["held"])
             if s.get("stop_candidate"):
                 s["stop_candidate"] = self._reviewed_stop(s)
+            if (
+                self.hardware
+                and self.writable
+                and (
+                    errors
+                    or s["stop_unconfirmed"]
+                    or s["recovery_required"]
+                    or s.get("robot_mode") == 9
+                )
+            ):
+                s["fault_review"] = dict(
+                    admission.fault_context(s),
+                    instance_id=self.instance,
+                    command_generation=self._generation,
+                )
             return s
 
     def _require(self):
@@ -591,7 +613,37 @@ class Controller(Motions, Configuration):
             self._event("失能已确认")
             return self.state()
 
-    def _hold(self, reason, *, failed=False, recover=False):
+    def firmware_mode(self, *, action, confirmed, review):
+        """Explicit recovery on the same pinned ROS transaction as other commands."""
+        with self._lock:
+            self._require()
+            if not self.hardware or action != "clear_fault" or confirmed is not True:
+                raise ValueError("请先确认现场已静止、故障原因已排除")
+            epoch = admission.cancel_generation()
+            s = self.state()
+            if not review or s.get("fault_review") != review:
+                raise ValueError("故障或设备状态已经变化，请重新核对")
+            if (
+                self.armed
+                or self.active
+                or self.jog_session
+                or not s["connected"]
+                or s["feedback_age"] >= 0.12
+                or s.get("feedback_frozen")
+                or s.get("robot_mode") not in (4, 5, 9)
+                or any(s.get(k) for k in ("running", "jog", "drag", "paused"))
+                or any(s["ros2_control"].get(k) for k in ("armed", "claimed", "stopping"))
+            ):
+                raise RuntimeError("请等待运动结束、控制器释放和新鲜静止反馈")
+            if s["robot_mode"] == 9 and not any(review.get("groups") or []):
+                raise RuntimeError("尚未获取有效报警码，请等待刷新")
+            self._point_plans.clear()
+            clear = (s, epoch) if s["robot_mode"] == 9 else None
+            self._hold("清除故障", recover=True, clear=clear)
+            self.fault = ""
+            return self.state()
+
+    def _hold(self, reason, *, failed=False, recover=False, clear=None):
         self.armed = False
         self._stop_latched = True
         self._generation += 1
@@ -600,7 +652,10 @@ class Controller(Motions, Configuration):
             admission.cancel_pending()
         try:
             observed = self.transport.read()
-            if (
+            clear_id = None
+            if clear is not None:
+                clear_id = admission.authorize_clear_error(self.transport, *clear)
+            elif (
                 recover
                 and self.hardware
                 and not observed.get("ros2_control", {}).get("armed")
@@ -629,6 +684,7 @@ class Controller(Motions, Configuration):
                     and not graph.get("stopping")
                     and not graph.get("armed")
                     and not graph.get("claimed")
+                    and (clear_id is None or s.get("cleared_alarm_id") == clear_id)
                 ):
                     break
                 if time.monotonic() >= deadline:
@@ -683,6 +739,8 @@ class Controller(Motions, Configuration):
             "target_positions",
             "native_target_positions",
             "feedback_generation",
+            "takeover_generation",
+            "physical_teach",
             "feedback_clock",
             "feedback_issue",
         )
@@ -709,17 +767,31 @@ class Controller(Motions, Configuration):
         if (
             not fault
             or not fault.get("firmware_id")
-            or fault.get("driver_failure")
             or task.get("id") != fault["firmware_id"]
             or task.get("status") != "aborted"
         ):
             return
+        # GetErrorID is asynchronous and may arrive after the stop transaction.
+        # Correlate it with the original ticket and alarm episode only.
+        alarm = sample.get("controller_alarm") or {}
+        matched = (
+            any(alarm.get("groups") or [])
+            and alarm.get("feedback_generation") == task.get("alarm_generation")
+            and alarm.get("since_ms", 0) <= task.get("alarm_sample_ms", -1)
+        )
+        if fault.get("driver_failure") and (not matched or fault.get("controller_alarm")):
+            return
         evidence = copy.deepcopy(task)
+        if matched:
+            fault["controller_alarm"] = copy.deepcopy(alarm)
+            evidence["error"] = alarm["message"]
         fault["driver_failure"] = evidence
         motion = self.history.get(fault["motion_id"])
         if motion and motion["status"] == "aborted":
             motion["firmware_status"] = "aborted"
             motion["driver_failure"] = evidence
+            if matched:
+                motion["controller_alarm"] = copy.deepcopy(alarm)
             cause = evidence.get("error")
             if cause and cause not in motion["error"]:
                 motion["error"] = cause + "; " + motion["error"]
@@ -746,7 +818,17 @@ class Controller(Motions, Configuration):
                         )
                         self._abort(details, data)
                         return
-                    self._advance(data, now, dt)
+                    if (data.get("physical_teach") or {}).get("pending"):
+                        # Drop the old JTC/forward reference locally. A hardware
+                        # stop would contend with the operator's hand guidance.
+                        self._point_plans.clear()
+                        if self.active and self._ticket is None:
+                            admission.cancel_pending()
+                            self._finish("cancelled", "已进入手动拖动，未下发的目标已取消")
+                        if data["ros2_control"]["claimed"]:
+                            self.transport.select(None)
+                    else:
+                        self._advance(data, now, dt)
                     self._heartbeat_deadline = time.monotonic() + 0.5
                 except Exception as exc:
                     self._abort(str(exc))
