@@ -763,18 +763,35 @@ def test_point_dashboard_uses_same_approved_endpoints(wide_dashboard, tmp_path):
             first = preview("#point-preview")
             assert len(first["segments"]) == 1 and first["segments"][0]["label"] == "直达"
             assert first["acc_j"] == 3
-            page.locator("#point-acc").press("End")
+
+            def auto_review(edit):
+                with page.expect_response("**/api/point-preview") as reply:
+                    edit()
+                assert reply.value.ok, reply.value.text()
+                page.wait_for_function("()=>!document.querySelector('#point-execute').disabled")
+                return reply.value.json()
+
+            # A slow preview must neither lock the editor nor restore an older goal.
+            joint = page.locator("#point-j1")
+            delayed = []
+            page.route("**/api/point-preview", lambda route: delayed.append(route), times=1)
+            with page.expect_request("**/api/point-preview"):
+                joint.fill("-31")
+            acc = auto_review(lambda: page.locator("#point-acc").press("End"))
+            assert acc["acc_j"] == 100 and acc["speed_j"] == 10
+            joint.fill("")
             assert page.locator("#point-execute").is_disabled()
-            page.locator("#point-j1").fill("-33")
-            assert page.locator("#point-execute").is_disabled()
+            typed = auto_review(lambda: joint.fill("-33"))
+            assert joint.evaluate("el=>el===document.activeElement")
+            assert m.native(typed["positions"]) == pytest.approx([-33, 65, 65, 80])
             speed = page.locator("#point-speed")
             assert speed.input_value() == "10" and speed.get_attribute("max") == "100"
             assert page.locator("#tcp-speed").get_attribute("max") == "20"
-            speed.press("End")
-            second = preview("#point-preview")
+            second = auto_review(lambda: speed.press("End"))
             assert second["speed_j"] == second["acc_j"] == 100
+            with page.expect_response("**/api/point-preview"):
+                delayed[0].continue_()
             assert "加速度 100%" in page.locator("#point-summary").inner_text()
-            page.wait_for_function("()=>!document.querySelector('#point-execute').disabled")
             assert not any(port == 30003 for port, _ in device.log)
             page.screenshot(path=str(tmp_path / "joint.png"))
             execute("#point-execute", second)
@@ -972,6 +989,12 @@ def test_drag_only_previews_and_servo_calls_are_rejected(wide_dashboard, tmp_pat
             page.mouse.up()
             page.wait_for_selector("#point-summary strong")
             assert not commands() and page.locator("#point-execute").is_enabled()
+            for selector in ("#point-speed", "#point-acc"):
+                drag(selector, 12, 0)
+                assert page.locator("#point-execute").is_disabled()
+                page.mouse.up()
+                page.wait_for_selector("#point-summary strong")
+                assert not commands() and page.locator("#point-execute").is_enabled()
             page.click("[data-motion=tcp]")
             drag("[data-axis=Z] circle", 0, -6)
             page.mouse.up()

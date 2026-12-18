@@ -468,6 +468,7 @@ function refresh() {
   const guiding = !faulted && s?.connected && (s.mode === 'drag' || s.physical_teach?.pending);
   const stopped = s?.stop_latched && s.enabled && !faulted && !s.motion && !s.streaming &&
     !s.ros2_control?.armed && !s.ros2_control?.claimed && !s.ros2_control?.stopping;
+  const settling = stopped && s.external_power && !s.attachable;
   $('alarm-brief').textContent = !s ? '诊断日志' : faulted ? '故障 · 查看日志' : '运行日志';
   $('alarm-brief').classList.toggle('faulted', faulted);
   $('light').className = 'light ' + (s ? 'online' : 'offline');
@@ -493,7 +494,7 @@ function refresh() {
     $('adopt-stop').disabled = !idle || !ui.authorized || s.enabled || s.errors?.length ||
       s.recovery_required || s.stop_unconfirmed || s.ros2_control?.armed || s.ros2_control?.claimed;
   }
-  $('enable').disabled = !idle || !ui.has('enable') || !!s?.errors?.length ||
+  $('enable').disabled = !idle || settling || !ui.has('enable') || !!s?.errors?.length ||
     !!s?.recovery_required || !!s?.stop_unconfirmed || !!outside || !!s?.outside_workcell ||
     !!s?.outside_command_limits?.length || !!s?.enable_issue;
   $('disable').hidden = !s?.enabled;
@@ -514,6 +515,7 @@ function refresh() {
     : ui.outsideControl && ui.info?.dashboard_writable ? '等待驱动就绪'
     : !writable ? '只读'
     : s.motion || s.streaming ? '运动中'
+    : settling ? '已停止 · 等待驱动稳定'
     : stopped && !outside && !s.outside_workcell ? '已停止 · 请重新使能'
     : s.command_ready ? '可发送运动指令' : '运动未就绪';
   $('engine').textContent = ui.info?.control_framework || '—';

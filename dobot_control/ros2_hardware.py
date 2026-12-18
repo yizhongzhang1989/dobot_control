@@ -217,6 +217,19 @@ class Backend:
         interrupted, self._interrupted_move = self._interrupted_move, None
         if (
             valid
+            and self.wide_allowed
+            and self.anchor is not None
+            and self._task["status"] in ("idle", "succeeded")
+            and self._source is not None
+            and generation[0] == self._source[0]
+            and generation[1] > self._source[1]
+        ):
+            # A fault can interrupt hand guidance before release is observed.
+            # Retire only the old fine-step origin. Explicit enable verifies
+            # the current pose and captures a new one; aborted moves stay fenced.
+            self.anchor = None
+        if (
+            valid
             and interrupted
             and generation == self._source
             and self._task["status"] == "aborted"

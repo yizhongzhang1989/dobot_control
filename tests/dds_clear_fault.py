@@ -94,6 +94,51 @@ def test_dashboard_can_clear_and_explicitly_reenable(wide_dashboard, enabled):
             robot.disable()
 
 
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+@pytest.mark.parametrize("power_off", [False, True])
+def test_alarm_during_idle_drag_retires_old_fine_start(wide_dashboard, power_off):
+    device, robot, web = wide_dashboard
+    device.q = [0.0, -0.176, 0.219, 0.0]
+    wait(lambda: web.state()["positions"][1] < 0)
+    initial = robot.enable()
+    try:
+        target = [-0.098, -0.176, 0.219, 0.0]
+        plan = robot.preview_point(positions=target, speed_j=49, acc_j=47)
+        receipt = robot.submit_point(plan)
+        assert receipt["status"] == "accepted", receipt
+        move = receipt["motion"]
+        wait(lambda: device.mode == 7)
+        device.q = target
+        device.mode = 5
+        assert robot.wait_result(move, timeout=3)["status"] == "succeeded"
+        device.mode = 6
+        wait(lambda: web.state()["physical_teach"]["active"])
+        device.q = [0.073, -0.17, 0.21, -0.003]
+        wait(lambda: web.state()["positions"][0] > 0.07)
+        review = alarm(device, robot, enabled=True)
+        assert not robot.query_state()["command_ready"]
+        robot.clear_fault(review=review, confirmed=True)
+        if power_off:
+            robot.disable()
+        else:
+            wait(lambda: web.state()["attachable"])
+        stopped = web.state()
+        assert not stopped["rearm_outside_anchor"] and not stopped["stop_candidate"]
+        assert not stopped["command_ready"] and stopped["last_motion"]["status"] == "succeeded"
+        assert stopped["wide_anchor"] == initial["wide_anchor"]
+        assert sum(cmd == "EnableRobot()" for _, cmd in device.log) == 1
+        web._request("POST", "enable", {"workspace_confirmed": True})
+        current = robot.query_state()
+        assert current["command_ready"] and current["fine_anchor"] == pytest.approx(device.q)
+        assert sum(cmd.startswith("JointMovJ(") for _, cmd in device.log) == 1
+        assert sum(cmd == "EnableRobot()" for _, cmd in device.log) == 1 + power_off
+    finally:
+        device.dashboard_override.clear()
+        device.mode = 5 if device.mode != 4 else 4
+        robot.stop()
+        robot.disable()
+
+
 @pytest.mark.parametrize("failure", ["refused", "persistent", "reset"])
 def test_clear_failure_stays_locked_and_never_retries(wide_dashboard, failure):
     device, robot, web = wide_dashboard

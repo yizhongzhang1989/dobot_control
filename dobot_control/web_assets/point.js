@@ -33,6 +33,7 @@ export function setupPoint(ui, cart, preview) {
     controls = {};
   let source = null,
     review = null,
+    editTimer,
     dirty = false,
     version = 0;
   const enabled = () => ui.has('point_motion') && ui.info?.dashboard_writable === true;
@@ -46,19 +47,21 @@ export function setupPoint(ui, cart, preview) {
     const id = 'point-j' + (i + 1);
     const row = targetRow($('point-joints'), name, i === 2 ? 'mm' : '°', id, id + '-range');
     const { field, range } = row;
-    range.oninput = () => {
-      field.value = fixed(range.valueAsNumber, 3);
-      field.oninput();
-    };
-    range.onchange = () => {
-      if (enabled() && dirty && !ui.busy && canReview(ui.state)) ui.run(() => check('point'));
-    };
-    field.oninput = () => {
+    function edit() {
       dirty = true;
       range.value = field.value;
       paintRange(range);
       invalidate();
       if (inputs.every((x) => x.validity.valid)) preview(si(inputs.map((x) => x.valueAsNumber)));
+    }
+    range.oninput = () => {
+      field.value = fixed(range.valueAsNumber, 3);
+      edit();
+    };
+    range.onchange = reviewJointEdit;
+    field.oninput = () => {
+      edit();
+      editTimer = setTimeout(reviewJointEdit, 300);
     };
     inputs.push(field);
     return row;
@@ -88,6 +91,7 @@ export function setupPoint(ui, cart, preview) {
     };
   }
   const acceleration = jointAcceleration(ui, $('point-options'), 'point-acc', '联动加速度', invalidate);
+  $('point-options').onchange = reviewJointEdit;
 
   const increments = $('tcp-increments');
   const step = elem('select');
@@ -111,6 +115,7 @@ export function setupPoint(ui, cart, preview) {
     increments.append(row);
   }
   function invalidate(message = '') {
+    clearTimeout(editTimer);
     version++;
     const last = review;
     review = null;
@@ -131,18 +136,31 @@ export function setupPoint(ui, cart, preview) {
       performance.now() < plan.expires
     );
   }
-  async function check(kind) {
+  // Background checks must not lock the inputs while the operator is still editing.
+  async function reviewJointEdit() {
+    if (!enabled() || !dirty || ui.busy || ui.stopping || ui.disabling || !canReview(ui.state) ||
+        !inputs.every((x) => x.validity.valid)) return;
+    const seq = version;
+    try {
+      await loadReview('point', seq);
+      if (seq === version) update('point');
+    } catch (error) {
+      if (seq === version && canReview(ui.state)) ui.report(error.message, 'error');
+    }
+  }
+  function check(kind) {
     invalidate();
-    if (!canReview(ui.state)) return;
-    const { speed, summary } = controls[kind],
-      seq = version;
+    if (canReview(ui.state)) return loadReview(kind, version);
+  }
+  async function loadReview(kind, seq) {
+    const { speed, summary } = controls[kind];
     const payload =
       kind === 'point'
         ? { positions: si(inputs.map(number)), acc_j: acceleration.value() }
         : { pose: pose(cart.map(number)), frame: $('cart-frame').value };
     const started = performance.now();
     const plan = await request('point-preview', { ...payload, speed_j: speed.valueAsNumber });
-    if (seq !== version) return;
+    if (seq !== version || !canReview(ui.state)) return;
     plan.expires = started + plan.valid_s * 1000;
     if (plan.motion_authorized !== false || !matches(plan)) throw Error('实测起点已改变，请重新检查');
     const expected = kind === 'tcp' ? 'MovL' : 'JointMovJ';
