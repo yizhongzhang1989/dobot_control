@@ -27,6 +27,8 @@ def check(root):
             "ros_parameters",
             "ros_state",
             "tcp_configuration",
+            "scara_geometry",
+            "scara_calibration",
         )
     )
     missing = [str(p.relative_to(root)) for p in required if not p.is_file()]

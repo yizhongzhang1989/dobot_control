@@ -2,6 +2,8 @@
 
 import math
 
+from robot_application_toolkit.scara_geometry import pose, vector, wrap, xyzr
+
 NAMES = ["joint1", "joint2", "joint3", "joint4"]
 SCALE = (math.pi / 180, math.pi / 180, 0.001, math.pi / 180)
 # Conservative *command* envelope, not inferred hard stops.
@@ -17,16 +19,6 @@ REST_RANGE = (0.0003, 0.0003, 0.00005, 0.0005)
 # A brake release is not encoder noise or motion completion. Allow at most
 # one arrival band plus the existing stable-position spread at power change.
 POWER_SHIFT = tuple(a + b for a, b in zip(TOL, REST_RANGE))
-
-
-def vector(x, n=4):
-    if (
-        not isinstance(x, (tuple, list))
-        or len(x) != n
-        or not all(type(v) in (int, float) and math.isfinite(v) for v in x)
-    ):
-        raise ValueError(f"expected {n} finite numbers")
-    return list(x)
 
 
 def checked(q):
@@ -84,29 +76,11 @@ def native(q):
     return [v / k for v, k in zip(vector(q), SCALE)]
 
 
-def pose(x, y, z, r):
-    return dict(position=[x, y, z], orientation=[0.0, 0.0, math.sin(r / 2), math.cos(r / 2)])
-
-
 def fk(q):
     a, b, z, c = q
     return pose(
         0.2 * (math.cos(a) + math.cos(a + b)), 0.2 * (math.sin(a) + math.sin(a + b)), z, a + b + c
     )
-
-
-def xyzr(p):
-    if not isinstance(p, dict) or set(p) != {"position", "orientation"}:
-        raise ValueError("expected position and orientation")
-    x, y, z = vector(p["position"], 3)
-    i, j, k, w = vector(p["orientation"])
-    if abs(i) + abs(j) > 1e-7 or abs(k * k + w * w - 1) > 1e-6:
-        raise ValueError("SCARA requires a unit yaw-only xyzw quaternion")
-    return [x, y, z, 2 * math.atan2(k, w)]
-
-
-def wrap(x):
-    return math.atan2(math.sin(x), math.cos(x))
 
 
 def ik(p, seed):
