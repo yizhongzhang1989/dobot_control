@@ -12,6 +12,7 @@ from . import admission, model as m, point
 from .jog_control import JogControl
 from .hardware import FREEZE_LIMIT
 from .jtc import JointEndpoint
+from .line_path import LinePath, PULSE_TIMEOUT
 from .wide import WideMove, acceleration, fine_step_allowed, path_allowed, setup_issue
 
 
@@ -23,7 +24,7 @@ def duration_s(value):
     return value
 
 
-class Motions(JogControl):
+class Motions(JogControl, LinePath):
     def _finish(self, status, error=""):
         if self.active:
             if status == "succeeded":
@@ -283,7 +284,18 @@ class Motions(JogControl):
         plan = self.planner.trajectory(start, points, joint_names)
         return self._submit("trajectory", start, plan.positions[-1].tolist(), generation, plan)
 
-    def movel(self, pose=None, *, point_id=None, **options):
+    def movel(self, pose=None, *, point_id=None, path_id=None, path_pulse=None, **options):
+        if path_id is not None or path_pulse is not None:
+            if (
+                pose is not None
+                or point_id is not None
+                or options
+                or (path_id is not None and path_pulse is not None)
+            ):
+                raise ValueError("Expected only one path operation")
+            return (
+                self._start_lines(path_id) if path_id is not None else self._pulse_lines(path_pulse)
+            )
         if point_id is not None:
             if pose is not None or options:
                 raise ValueError("直线执行只接受已预检的编号")
@@ -384,6 +396,7 @@ class Motions(JogControl):
                 valid_until=deadline,
                 wide_axis=axis,
                 straight=task.get("interpolation") == "MovL",
+                start_path=task["kind"] == "line_path",
                 speed_j=task.get("speed_j"),
                 acc_j=task.get("acc_j") if jtc else None,
                 cancel_epoch=cancel_epoch,
@@ -552,6 +565,16 @@ class Motions(JogControl):
                     segment_positions=list(self._goal),
                     completed=[],
                 )
+        if self.active["kind"] == "line_path":
+            self._line_id = self.active["id"]
+            self._hardware_timeout = 2 + sum(
+                point.timeout(x.start, x.target, x.speed, True) for x in self._lines
+            )
+            self.active.update(
+                segments=len(self._lines),
+                positions=list(self._lines[-1].target),
+                duration=self._hardware_timeout,
+            )
         self._dispatch_thread = threading.Thread(
             target=self._handoff,
             args=(self.active, self._generation, move.axis if move else None, cancel_epoch),
@@ -568,6 +591,8 @@ class Motions(JogControl):
         elapsed = now - self._started
         if self.hardware:
             task = data.get("firmware_motion", {})
+            if self.active["kind"] == "line_path" and now - self._line_pulse >= PULSE_TIMEOUT:
+                raise RuntimeError("Linear path client heartbeat expired")
             if elapsed > self._hardware_timeout:
                 raise RuntimeError("Firmware result timeout; verify stop")
             if self._ticket is None:
@@ -579,6 +604,9 @@ class Motions(JogControl):
             if task.get("id") != self._ticket:
                 if now - self._dispatched > 0.5:
                     raise RuntimeError("Firmware motion identity mismatch")
+                return
+            if self.active["kind"] == "line_path":
+                self._advance_lines(data, now, task)
                 return
             if "start_observed" in task:
                 self.active.update(

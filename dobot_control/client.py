@@ -44,6 +44,16 @@ class M1RosClient(RosRobotClient):
         """Inspect all base-frame flange solutions (m, m, m, rad); never dispatch."""
         return self._rpc("preview_cartesian_path", {"xyzr_si": xyzr_si})
 
+    def preview_lines(self, lines):
+        return self._rpc("preview_cartesian_path", {"lines": lines})
+
+    def submit_lines(self, review):
+        return self._submit_once(lambda c: c._rpc("movel", {"path_id": review["plan_id"]}))
+
+    def pulse_lines(self, motion_id, cursor):
+        pulse = dict(id=motion_id, cursor=cursor, stamp_ns=time.time_ns())
+        return self._rpc("movel", {"path_pulse": pulse}, timeout=0.5)
+
     def preview_joint_path(self, waypoints):
         """Read a pinned ROS snapshot and interpolate absolute joint waypoints in SI."""
         return self._rpc("preview_cartesian_path", {"waypoints": waypoints})

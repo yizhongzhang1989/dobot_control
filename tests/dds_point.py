@@ -114,6 +114,114 @@ def test_dashboard_hand_guidance_discards_draft_and_tracks_release(wide_dashboar
 
 
 @pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+@pytest.mark.parametrize("case", ["finish", "lost_pulse", "stop_staged"])
+def test_linear_path_one_claim_measured_turns_and_no_replay(wide_dashboard, case):
+    device, robot, _ = wide_dashboard
+    robot.enable()
+    try:
+        start = device.q.copy()
+        goal = start.copy()
+        goal[2] -= 0.01
+        plan = robot.preview_lines([dict(positions=q, speed=3) for q in [goal, start, goal, start]])
+        receipt = robot.submit_lines(plan)
+        assert receipt["status"] == "accepted", receipt
+        mid = receipt["motion_id"]
+        wait(lambda: device.mode == 7)
+        if case == "lost_pulse":
+            wait(lambda: robot.motion(mid)["status"] == "aborted")
+            assert "heartbeat" in robot.motion(mid)["error"]
+            assert device.mode == 5
+            assert sum(c.startswith("MovL(") for _, c in device.log) == 1
+            return
+        seen = []
+        for i, q in enumerate([goal, start, goal, start]):
+            wait(lambda: device.mode == 7)
+            device.q = q.copy()
+            device.q[2] += 0.001 if i % 2 == 0 else -0.001
+            for _ in range(5):
+                report = robot.pulse_lines(mid, len(seen))
+                assert report["status"] == "running", report
+                seen.extend(report["completed"])
+                time.sleep(0.045)
+            assert sum(c.startswith("MovL(") for _, c in device.log) == i + 1
+            if case == "stop_staged":
+                assert sum(c.startswith("InverseSolution(") for _, c in device.log) == 2
+                robot.stop()
+                device.q = q
+                time.sleep(0.2)
+                assert robot.motion(mid)["status"] != "succeeded"
+                assert sum(c.startswith("MovL(") for _, c in device.log) == 1
+                return
+            device.q = q
+            device.mode = 5
+        wait(lambda: robot.motion(mid)["status"] != "running")
+        report = robot.pulse_lines(mid, len(seen))
+        seen.extend(report["completed"])
+        assert report["status"] == "succeeded", report
+        assert len(seen) == 4
+        assert all(
+            m.near(row["positions"], q)
+            for row, q in zip(seen, [goal, start, goal, start], strict=True)
+        )
+        assert robot.submit_lines(plan)["status"] == "rejected"
+        assert sum(c.startswith("MovL(") for _, c in device.log) == 4
+        assert sum(c == "Sync()" for _, c in device.log) == 2
+    finally:
+        device.mode = 5
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_guidance_after_stop_accepts_only_a_new_review_at_the_released_pose(wide_dashboard):
+    device, robot, web = wide_dashboard
+    robot.enable()
+    try:
+        first = robot.preview_point(positions=[0.15, 0.8, 0.12, 0.25], speed_j=10)
+        arrivals(device, robot, robot.submit_point(first)["motion"], first)
+        before = robot.stop()
+        old = robot.preview_point(positions=[0.2, 0.8, 0.12, 0.25], speed_j=10)
+        wire = list(device.log)
+        for q in ([-0.075, -1.093, 0.121, -0.567], [-0.2, -0.95, 0.14, -0.45]):
+            device.mode = 6
+            wait(lambda: robot.query_state()["physical_teach"]["active"])
+            device.target_override = device.q.copy()
+            device.q = q
+            device.mode = 5
+            wait(lambda: m.near(robot.query_state()["positions"], q))
+            time.sleep(0.16)
+            assert robot.query_state()["rearm_outside_anchor"]
+            device.target_override = None
+            wait(lambda: robot.query_state()["attachable"])
+            released = robot.query_state()
+            assert not released["rearm_outside_anchor"]
+            assert released["fine_anchor"] == pytest.approx(q)
+            assert released["wide_anchor"] == before["wide_anchor"]
+            assert released["stop_latched"] and not released["command_ready"]
+            assert not released["ros2_control"]["armed"] and not released["errors"]
+            wait(lambda: web.state()["fine_anchor"] == pytest.approx(q))
+        assert device.log == wire
+        robot.enable()
+        assert robot.submit_point(old)["status"] == "rejected"
+        target = device.q.copy()
+        target[2] += 0.001
+        new = robot.preview_point(pose=m.fk(target), speed_j=1)
+        assert new["start"] == pytest.approx(device.q)
+        arrivals(device, robot, robot.submit_point(new)["motion"], new)
+        commands = [cmd for _, cmd in device.log[len(wire) :]]
+        assert commands.count("ResetRobot()") == 1
+        assert sum(cmd.startswith("MovL(") for cmd in commands) == 1
+        assert not any(
+            cmd.startswith(("EnableRobot(", "Continue(", "JointMovJ(")) for cmd in commands
+        )
+    finally:
+        device.target_override = None
+        device.mode = 5
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
 def test_idle_hand_guidance_after_jtc_rebases_without_firmware_writes(wide_dashboard):
     device, robot, web = wide_dashboard
     robot.enable()

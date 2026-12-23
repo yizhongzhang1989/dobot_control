@@ -60,6 +60,7 @@ class Hardware:
         self.takeovers = 0
         self.last_non_drag = 0
         self.last_drag_source = None
+        self.guided_release = None
         self.local_jog = False
         self._alarm_thread = None
         self._alarm_query_at = 0.0
@@ -284,6 +285,18 @@ class Hardware:
                                     self.last_non_drag = self.takeovers
                                 else:
                                     self.last_drag_source = (self.generation, self.takeovers)
+                                    self.guided_release = self.last_drag_source
+                            # Keep evidence across manager ticks, but never attribute
+                            # later powered motion or an alarm to a preceding drag.
+                            if self.guided_release and (
+                                s["robot_mode"] not in (5, 6)
+                                or not s["enabled"]
+                                or s["errors"]
+                                or s["paused"]
+                                or s["jog"]
+                                or s["running"]
+                            ):
+                                self.guided_release = None
                             physical_mode = mode
                             s["feedback_generation"] = self.generation
                             s["takeover_generation"] = self.takeovers

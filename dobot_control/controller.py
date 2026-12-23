@@ -72,6 +72,8 @@ class Controller(Motions, Configuration):
         self.jog_allowed = self.point_allowed and sample.get("native_jog") is True
         self.workspace = point.workspace_for(sample.get("workspace_spec"), host, self.point_allowed)
         self._point_plans = {}
+        self._line_review = self._line_id = None
+        self._lines_supported = bool(self.point_allowed and sample.get("linear_path"))
         self.stroke = VerticalStroke.parse(sample.get("vertical_stroke"))
         self.wide_allowed = bool(
             self.hardware and self.writable and sample.get("wide_motion") and not self.stroke
@@ -141,6 +143,8 @@ class Controller(Motions, Configuration):
                 )
             if self.jog_allowed:
                 capabilities.append("native_jog")
+            if self._lines_supported:
+                capabilities.append("linear_path")
             if not self.hardware:
                 capabilities += [
                     "trajectory",

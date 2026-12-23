@@ -59,6 +59,10 @@ ros2 launch dobot_control dashboard.launch.py namespace:=/dobot dashboard_port:=
 不能直达时预检拒绝，不自动抬升或绕行。自碰撞检查、避障、中间目标及执行顺序由上层负责。
 见[点到点操作与限制](docs/point-motion.md)。
 
+显式可写且支持 `linear_path` 的实例还接受[固定腕角的连续直线路径](docs/ros2-control.md#固定腕角的连续直线路径)。
+上层一次核对整条路径，运行中维持心跳；硬件仅预备紧邻的下一段，确认拐点到位后立即衔接。
+一般单点动作仍然独立执行，不把并发请求排队。
+
 独立调试实例还可显式开启[原生单轴按住点动](docs/commissioning.md#原生单轴按住点动)。
 该功能默认关闭。启用后，长按单轴方向按钮使用原生 MoveJog，松手制动。
 

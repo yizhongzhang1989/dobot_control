@@ -552,6 +552,69 @@ def test_expiring_and_reordered_position_writes_are_fenced(device, monkeypatch):
         assert all(port != 30003 for port, _ in device.log)
 
 
+@pytest.mark.parametrize("interruption", [None, 7, 9, 11])
+def test_released_drag_is_one_shot_and_rejects_other_motion_or_alarm(device, interruption):
+    with closing(
+        Backend(dict(backend="hardware", allow_motion=True, wide_motion=True, host="127.0.0.1"))
+    ) as c:
+        enable(c)
+        c.stop()
+        original = device.q.copy()
+        wire = list(device.log)
+        device.mode = 6
+        wait(lambda: c.read()["physical_teach"]["active"])
+        device.q = [0.7, -0.4, 0.14, 0.1]
+        if interruption:
+            # The native reader sees the interruption even if the manager misses it.
+            device.mode = interruption
+            wait(lambda: c.device.read()["robot_mode"] == interruption)
+        device.mode = 5
+        wait(lambda: c.read()["attachable"])
+        expected = original if interruption else device.q.copy()
+        assert c.read()["fine_anchor"] == pytest.approx(expected)
+        device.q = [0.6, -0.4, 0.13, 0.1]
+        wait(lambda: m.near(c.read()["positions"], device.q))
+        wait(lambda: c.read()["attachable"])
+        assert c.read()["fine_anchor"] == pytest.approx(expected)
+        assert not c.read()["command_ready"]
+        # Alarm diagnostics may issue a read-only GetErrorID query.
+        assert all(cmd == "GetErrorID()" for _, cmd in device.log[len(wire) :])
+
+
+def test_release_outside_surveyed_cell_never_moves_the_anchor(device):
+    spec = dict(
+        model="M1 Pro",
+        host="127.0.0.1",
+        tool="flange",
+        revision="fixture",
+        cells_si=[dict(lower=[0, 0, 0.05, 0], upper=[0.4, 1, 0.15, 0.5])],
+    )
+    with closing(
+        Backend(
+            dict(
+                backend="hardware",
+                allow_motion=True,
+                wide_motion=True,
+                host=spec["host"],
+                workspace=spec,
+            )
+        )
+    ) as c:
+        enable(c)
+        c.stop()
+        original = device.q.copy()
+        device.mode = 6
+        wait(lambda: c.read()["physical_teach"]["active"])
+        device.q = [0.2, 0.5, 0.19, 0.15]
+        device.mode = 5
+        wait(lambda: c.read()["attachable"])
+        assert c.read()["fine_anchor"] == pytest.approx(original)
+        device.q = [0.2, 0.5, 0.14, 0.15]
+        wait(lambda: m.near(c.read()["positions"], device.q))
+        wait(lambda: c.read()["attachable"])
+        assert c.read()["fine_anchor"] == pytest.approx(original)
+
+
 def test_physical_takeover_does_not_reclaim_or_write(device):
     with closing(backend()) as c:
         enable(c)

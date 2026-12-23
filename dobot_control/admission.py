@@ -34,6 +34,10 @@ WIDE.update({500 + speed: (0, speed) for speed in range(1, point.MAX_SPEED + 1)}
 LINEAR = {600 + speed: (0, speed) for speed in range(1, point.MAX_LINEAR_SPEED + 1)}
 WIDE.update(LINEAR)
 _MOVE_CODES = {(axis, speed, op in LINEAR): op for op, (axis, speed) in WIDE.items()}
+PATH_START = {800 + speed: (0, speed) for speed in range(1, 6)}
+PATH_NEXT = {base + speed: (speed, base == 820) for base in (810, 820) for speed in range(1, 6)}
+LINEAR.update(PATH_START)
+WIDE.update(PATH_START)
 MOVES = frozenset((MOVE, *WIDE))
 # Base operation IDs are below 1000. Bind the optional AccJ to the same
 # signed ticket without adding a writable, persistent hardware parameter.
@@ -167,6 +171,7 @@ def verify(changes, key, expected_epoch):
         or (
             op not in (ENABLE, DISABLE, *RECOVERY_OPS, ADOPT_STOP, ATTACH, UPDATE, RELEASE)
             and op not in MOVES
+            and op not in PATH_NEXT
             and op not in JOG
         )
         or identifier != int(identifier)
@@ -335,6 +340,7 @@ def authorize_target(
     acc_j=None,
     cancel_epoch=None,
     straight=False,
+    start_path=False,
 ):
     operation = MOVE
     if straight and wide_axis != 0:
@@ -347,6 +353,10 @@ def authorize_target(
             raise ValueError("Unknown M1 Pro axis or speed")
     if straight and acc_j is not None:
         raise ValueError("AccJ requires a joint endpoint")
+    if start_path:
+        if not straight or not 1 <= speed_j <= 5:
+            raise ValueError("Path requires a low-speed linear first leg")
+        operation = 800 + speed_j
     return _authorize(
         transport,
         operation,
@@ -355,3 +365,16 @@ def authorize_target(
         cancel_epoch=cancel_epoch,
         acc_j=acc_j,
     )
+
+
+def authorize_next_line(transport, epoch, target, speed, last, cancel_epoch):
+    if type(speed) is not int or not 1 <= speed <= 5 or type(last) is not bool:
+        raise ValueError("Invalid line continuation")
+    _, changes = _signed_parameters(
+        load_key(),
+        epoch,
+        (820 if last else 810) + speed,
+        m.checked(target),
+        cancel_epoch=cancel_epoch,
+    )
+    _send(transport, changes)

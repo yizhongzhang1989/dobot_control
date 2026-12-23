@@ -373,6 +373,11 @@ def verify_line(host, move, *, send_before, guard):
     hand = int(move.start[1] > 0)
     request(host, 29999, f"SetArmOrientation({hand})", send_before=send_before, guard=guard)
     request(host, 30003, "Sync()", send_before=send_before)
+    verify_line_solution(host, move, send_before=send_before)
+
+
+def verify_line_solution(host, move, *, send_before):
+    """Read back the next endpoint without changing the active planning hand or queue."""
     args = cartesian_args(move.line.end)
     raw = request(host, 29999, f"InverseSolution({args},0,0)", send_before=send_before)
     solved = si([float(v) for v in raw.split(",")])

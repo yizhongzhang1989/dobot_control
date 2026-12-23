@@ -26,6 +26,7 @@ from .admission import (
     cancel_pending,
 )
 from .jog import NativeJog
+from .line_path import PreparedLine, leg
 from .hardware import Hardware, MotionSpeeds, STEP, STEP_OBSERVATION, WIDE_FREEZE, compatible, idle
 from .vertical import VerticalStroke
 
@@ -89,6 +90,7 @@ class Backend:
         self._released = False
         self._attach_rest = None
         self._manual = False
+        self._observed_release = None
         self._reset_drag_source = None
         self.workspace_spec = config.get("workspace")
         self.point_allowed = config.get("point_motion", False)
@@ -133,6 +135,7 @@ class Backend:
         self._epoch = secrets.randbits(48) + 1
         self._permit = None
         self._prepared = None
+        self._next_line = None
         self._exchange = None
         self._input = "waiting"
         self._activation_hold = None
@@ -355,6 +358,9 @@ class Backend:
         op, identifier, expires, target, generation, acc_j = admission.verify(
             changes, key, self._epoch
         )
+        if op in admission.PATH_NEXT:
+            self._stage_next_line(op, target, expires, generation)
+            return
         if op in (admission.UPDATE, admission.RELEASE):
             if (
                 self.native_jog is None
@@ -491,9 +497,15 @@ class Backend:
             ):
                 raise RuntimeError("endpoint outside current M1 Pro commissioning envelope")
             start = m.measured(s["positions"])
+            if op in admission.PATH_START and abs(move.line.end[3] - move.line.start[3]) > sum(
+                m.HOLD_NOISE
+            ):
+                raise ValueError("Linear path must preserve yaw")
             self._input = "consumed"
             self._interrupted_move = self._verified_hold = self._stop_candidate = None
             self._task = dict(id=identifier, status="prepared", error="", positions=q)
+            if op in admission.PATH_START:
+                self._task.update(leg=0, more=True)
             if move:
                 self._task.update(axis=move.axis, speed_j=move.speed, acc_j=move.acceleration)
                 self.device.wide_fault = None
@@ -569,6 +581,106 @@ class Backend:
         ):
             raise RuntimeError("No advancing source measurement at dispatch")
         return s
+
+    def _stage_next_line(self, op, target, expires, generation):
+        task = self._task
+        if (
+            not self.point_allowed
+            or not self.armed
+            or self._manual
+            or self.fault
+            or self.unconfirmed
+            or self._next_line is not None
+            or task["status"] != "running"
+            or not task.get("more")
+            or not task.get("acknowledged")
+            or not task.get("start_observed")
+            or task["leg"] >= 511
+            or generation != self._cancel_epoch
+        ):
+            raise RuntimeError("No active line accepts a continuation")
+        s = self.device.read()
+        self._check_wide(s, running=True)
+        if (
+            self._source != (s["feedback_generation"], s["takeover_generation"])
+            or s["feedback_frozen"]
+            or s["feedback_age"] >= 0.12
+        ):
+            raise RuntimeError("Stale or changed line source")
+        speed, last = admission.PATH_NEXT[op]
+        move = leg(task["positions"], target, speed, self.workspace)
+        self._epoch = secrets.randbits(48) + 1
+        self._next_line = PreparedLine(self.device.host, move, expires, last)
+
+    def _write_continuation(self, staged):
+        if staged.error or time.monotonic() >= staged.expires:
+            raise RuntimeError(staged.error or "Next line expired")
+        if staged.exchange is None or not staged.claimed:
+            return
+        task = self._task
+
+        def guard():
+            s = self.device.read()
+            if (
+                self._next_line is not staged
+                or self.closed
+                or not self.armed
+                or self.fault
+                or self._manual
+                or self.unconfirmed
+                or self._cancel_epoch != _generation()
+                or self._source != (self.device.generation, self.device.takeovers)
+                or self._source != (s["feedback_generation"], s["takeover_generation"])
+                or s["feedback_clock"]["freeze_faults"] != self._armed_freeze_faults
+                or task["status"] != "running"
+                or not task.get("more")
+                or not task.get("acknowledged")
+            ):
+                raise RuntimeError("Line continuation withdrawn")
+            self._check_wide(s, running=True)
+            # Exact stop at a reversal, not a timed dwell. Do not queue
+            # horizontal movement while Z is still below its travel height.
+            if (
+                s["feedback_frozen"]
+                or s["feedback_age"] >= 0.04
+                or s["timestamp_ms"] <= self._after
+                or not idle(s)
+                or not m.near(s["positions"], task["positions"])
+                or not m.near(s["target_positions"], task["positions"])
+                or not m.near(s["velocities"], [0.0] * 4, m.REST_SPEED)
+            ):
+                raise _AwaitMeasurement()
+            if not compatible(s) or wide.setup_issue(s):
+                raise RuntimeError("Line handoff feedback incompatible")
+            staged.move.check(s)
+            return s
+
+        try:
+            s = guard()
+            staged.exchange.send_once(send_before=staged.expires, guard=guard)
+        except _AwaitMeasurement:
+            return
+        previous = dict(positions=s["positions"], timestamp_ms=s["timestamp_ms"])
+        self._finish_meter()
+        move = staged.move
+        self._exchange = staged.exchange
+        self._next_line = None
+        self.device.wide_move = move
+        self._start_q = s["positions"].copy()
+        self.reference = list(move.target)
+        self.anchor = task["positions"].copy()
+        self._deadline = time.monotonic() + point.timeout(move.start, move.target, move.speed, True)
+        self._settled = None
+        task.update(
+            leg=task["leg"] + 1,
+            previous=previous,
+            positions=self.reference.copy(),
+            speed_j=move.speed,
+            acc_j=move.acceleration,
+            acknowledged=False,
+            start_observed=False,
+            more=not staged.last,
+        )
 
     def _stroke_guard(self, s):
         self.stroke.check(s, self.device.stroke_leg)
@@ -747,6 +859,8 @@ class Backend:
         if s["feedback_frozen"]:
             self._settled = None
             return
+        if task.get("more"):
+            return
         target = self._task["positions"]
         if (
             s["timestamp_ms"] > self._after
@@ -868,6 +982,47 @@ class Backend:
             return False
         return s["timestamp_ms"] - rest[1] >= _SETTLE_MS
 
+    def _observe_released_drag(self, s, attachable):
+        """Track hand guidance after a clean stop without claiming the drive."""
+        source = (s["feedback_generation"], s["takeover_generation"])
+        if (
+            self.armed
+            or not self.wide_allowed
+            or self.anchor is None
+            or self._source is None
+            or source[0] != self._source[0]
+            or source[1] <= self._source[1]
+            or self.device.guided_release != source
+            or self.device.last_non_drag > self._source[1]
+            or source == self._observed_release
+            or self._task["status"] not in ("idle", "succeeded")
+            or self.fault
+            or self.unconfirmed
+            or self.native_jog
+            or self._permit
+            or self._stop_candidate
+            or self._interrupted_move
+            or self.device.interrupted
+            or s["feedback_clock"]["freeze_faults"] != self._armed_freeze_faults
+        ):
+            return False
+        if not attachable or s["feedback_frozen"]:
+            return True
+        # Consume this release once. A later position change without a new
+        # drag must not move the reference, even if it re-enters the workcell.
+        self._observed_release = source
+        reference = m.feedback_reference(s["positions"])
+        if wide.setup_issue(s) or not wide.inside(
+            self.wide_anchor, reference, wide.ROUNDING, self.workspace
+        ):
+            return False
+        self.anchor = reference.copy()
+        self.reference = reference
+        self._epoch = secrets.randbits(48) + 1
+        # _source still identifies the last armed session. Only a new
+        # authorized attach can replace it or enable commands.
+        return False
+
     def read(self):
         if self.closed:
             raise RuntimeError("M1 Pro adapter is closed")
@@ -920,6 +1075,10 @@ class Backend:
             data["control_positions"] = data["positions"]
             data["positions"] = raw
             data["target_positions"] = data.pop("raw_target_positions")
+        attachable = self._attachable(data)
+        pending = False
+        if not self.sim and not self.armed and data.get("connected"):
+            pending = self._observe_released_drag(data, attachable)
         return dict(
             data,
             errors=errors,
@@ -937,12 +1096,13 @@ class Backend:
             vertical_stroke=self.stroke.snapshot() if self.stroke else None,
             wide_motion=self.wide_allowed,
             point_motion=self.point_allowed,
+            linear_path=self.point_allowed,
             native_jog=self.jog_allowed,
             workspace_spec=self.workspace_spec,
             wide_anchor=self.wide_anchor,
             fine_anchor=self.anchor,
             external_power=self._external_power(data),
-            attachable=self._attachable(data),
+            attachable=attachable,
             last_disable=self.last_disable,
             stop_candidate=self._stop_candidate,
             last_adoption=self.last_adoption,
@@ -950,7 +1110,9 @@ class Backend:
             stop_unconfirmed=self.unconfirmed,
             recovery_required=bool(self.fault),
             physical_teach=dict(
-                active=teaching, pending=self._manual, generation=data.get("takeover_generation", 0)
+                active=teaching,
+                pending=self._manual or pending,
+                generation=data.get("takeover_generation", 0),
             ),
             freedrive=dict(available=False, active=False, confirmed=False),
         )
@@ -1154,6 +1316,9 @@ class Backend:
             prepared.wait_for_reply(expires)
 
     def _cancel_exchange(self):
+        if self._next_line is not None:
+            self._next_line.cancel()
+            self._next_line = None
         if self.native_jog:
             self.native_jog.close()
             self.native_jog = None
@@ -1204,6 +1369,10 @@ class Backend:
         if self.native_jog:
             self.reference = q
             self.native_jog.write(q, self._monitor_jog)
+            return
+        if self._next_line is not None and tuple(q) == self._next_line.move.target:
+            self._next_line.claimed = True
+            self._write_continuation(self._next_line)
             return
         task = self._task
         if task["status"] == "prepared" and q == task["positions"]:

@@ -87,11 +87,14 @@ class Configuration:
         speed=0.005,
         angular_speed=0.05,
         point_target=None,
+        lines=None,
         waypoints=None,
         xyzr_si=None,
     ):
-        if sum(v is not None for v in (poses, point_target, waypoints, xyzr_si)) != 1:
+        if sum(v is not None for v in (poses, point_target, waypoints, xyzr_si, lines)) != 1:
             raise ValueError("Expected one preview request")
+        if lines is not None:
+            return self._preview_lines(lines)
         if waypoints is not None or xyzr_si is not None:
             with self._lock:
                 if waypoints is not None:
