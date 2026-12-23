@@ -459,7 +459,10 @@ def arrivals(device, robot, task, review):
     args = [float(x) for x in cmd.split("(")[1].split(",")[:4]]
     if review["interpolation"] == "MovL":
         assert task["controller"] == "forward_position_controller"
-        assert cmd.startswith("MovL(") and f"User=0,Tool=0,SpeedL={review['speed_j']}," in cmd
+        assert (
+            cmd.startswith("MovL(")
+            and f"User=0,Tool=0,SpeedL={review['speed_l']},AccL={review['acc_l']}," in cmd
+        )
         wire = m.ik(
             m.pose(args[0] / 1000, args[1] / 1000, args[2] / 1000, args[3] * m.SCALE[0]),
             device.q,
@@ -794,7 +797,13 @@ def test_low_and_extended_targets_reach_firmware_once_and_stop_cancels_current_m
             (dict(positions=elbow), elbow, "JointMovJ"),
         ]:
             before = len(device.log)
-            review = robot.preview_point(**request, speed_j=100 if command == "JointMovJ" else 20)
+            if command == "MovL":
+                with pytest.raises(RuntimeError, match="ROS REJECTED"):
+                    robot.preview_point(**request, speed_j=20)
+                with pytest.raises(RuntimeError, match="ROS REJECTED"):
+                    robot.preview_point(**request, speed_j=5, acc_l=4)
+                assert not any(port == 30003 for port, _ in device.log[before:])
+            review = robot.preview_point(**request, speed_j=100 if command == "JointMovJ" else 5)
             assert review["speed_j"] == (100 if command == "JointMovJ" else 5)
             assert not review["motion_authorized"] and review["positions"] == pytest.approx(target)
             receipt = robot.submit_point(review)
@@ -918,6 +927,19 @@ def test_point_dashboard_uses_same_approved_endpoints(wide_dashboard, tmp_path):
             page.get_by_role("button", name="X +", exact=True).click()
             before = m.xyzr(m.fk(device.q))
             tcp = preview("#cart-preview")
+            assert (tcp["speed_l"], tcp["acc_l"]) == (10, 5)
+            slider = page.locator("#tcp-acc")
+            slider.press("Home")
+            assert page.locator("#execute-cart").is_disabled()
+            assert preview("#cart-preview")["acc_l"] == 1
+            page.click("#tcp-acc-auto")
+            assert page.locator("#execute-cart").is_disabled()
+            assert preview("#cart-preview")["acc_l"] == 5
+            slider.press("Home")
+            slider.press("ArrowRight")
+            tcp = preview("#cart-preview")
+            assert (tcp["speed_l"], tcp["acc_l"]) == (10, 2)
+            assert "加速度 2%" in page.locator("#tcp-summary").inner_text()
             assert tcp["tcp_pose"]["position"][0] == pytest.approx(before[0] + 0.005, abs=2e-6)
             page.wait_for_function("()=>!document.querySelector('#execute-cart').disabled")
             page.screenshot(path=str(tmp_path / "tcp.png"))

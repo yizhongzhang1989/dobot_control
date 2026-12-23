@@ -81,12 +81,15 @@ def test_full_model_workspace_and_direct_low_moves():
         assert target.goal == tuple(b) and target.speed == 100
     for straight in (False, True):
         a, b = m.si([79, 35, 60, 340]), m.si([80, 35, 58, 341])
-        target = point.plan(a, b, area, 10, straight=straight)
+        requested = 5 if straight else 10
+        target = point.plan(a, b, area, requested, straight=straight)
         assert target.goal == tuple(b) and bool(target.line) == straight
-        assert target.speed == (5 if straight else 10)
-    assert point.plan(b, a, area, 20, straight=True).speed == 12
-    with pytest.raises(ValueError, match="1–20%"):
-        point.plan(a, b, area, 21, straight=True)
+        assert target.speed == requested
+    assert point.plan(b, a, area, 12, straight=True).speed == 12
+    with pytest.raises(ValueError, match="1–12%"):
+        point.plan(b, a, area, 20, straight=True)
+    with pytest.raises(ValueError, match="1–5%"):
+        point.plan(a, b, area, 10, straight=True)
     for v in [-1, 0, True, 101, 1.5]:
         with pytest.raises(ValueError):
             point.plan(start, goal, area, v)
@@ -200,3 +203,25 @@ def test_wrong_firmware_hand_is_rejected_before_motion(monkeypatch, sign, hand):
         protocol.verify_line("127.0.0.1", move, send_before=1, guard=lambda: None)
     assert seen[:2] == [f"SetArmOrientation({hand})", "Sync()"]
     assert len(seen) == 3 and seen[-1].startswith("InverseSolution(")
+
+
+def test_separate_tcp_ratios_require_exact_direction_and_type():
+    a, b = [0.1, 0.6, 0.12, 0.2], [0.1, 0.6, 0.10, 0.2]
+    area = point.workspace_for(None, None, True)
+    for start, goal, speed, acc in [
+        (a, b, 5, 3),
+        (b, a, 12, 5),
+        (a, [0.14, 0.6, 0.12, 0.16], 20, 5),
+    ]:
+        default = point.plan(start, goal, area, speed, straight=True)
+        assert (default.speed, default.acceleration) == (speed, acc)
+        for value in (1, acc):
+            manual = point.plan(start, goal, area, speed, straight=True, acc_l=value)
+            assert manual.acceleration == value and manual.acc_j is None
+        for value in (0, True, 1.0, acc + 1, "1"):
+            with pytest.raises(ValueError, match="AccL"):
+                point.plan(start, goal, area, speed, straight=True, acc_l=value)
+        with pytest.raises(ValueError, match="未自动降速"):
+            point.plan(start, goal, area, speed + 1, straight=True)
+    with pytest.raises(ValueError, match="AccL"):
+        point.plan(a, b, area, 20, acc_l=2)

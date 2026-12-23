@@ -7,6 +7,8 @@ from . import linear, model as m, wide
 
 MAX_SPEED = 100
 MAX_LINEAR_SPEED = 20
+HORIZONTAL_ACC_L = 5
+MAX_ACC_L = max(HORIZONTAL_ACC_L, wide.POSITIVE[2][1], wide.NEGATIVE[2][1])
 
 
 def workspace_for(spec, host, enabled):
@@ -17,12 +19,19 @@ def workspace_for(spec, host, enabled):
     return area
 
 
-def limits(area):
+def limits(area, *, linear_acceleration=False):
     return dict(
         lower=[min(cell[j][0] for cell in area.cells) for j in range(4)],
         upper=[max(cell[j][1] for cell in area.cells) for j in range(4)],
         max_speed=MAX_SPEED,
         max_linear_speed=MAX_LINEAR_SPEED,
+        max_linear_acceleration=MAX_ACC_L if linear_acceleration else None,
+        linear_directions={
+            key: dict(
+                max_speed_l=speed, default_acc_l=acc, max_acc_l=acc if linear_acceleration else None
+            )
+            for key, (speed, acc) in linear_directions().items()
+        },
         revision=area.revision,
     )
 
@@ -88,28 +97,47 @@ def target_for(model, start, *, positions=None, pose=None, frame="base"):
     return [a if abs(b - a) <= eps else b for a, b, eps in zip(start, target, wide.HOLD_NOISE)]
 
 
-def _limits(a, b, speed, scale, *, straight, acc_j):
-    cap = MAX_LINEAR_SPEED if straight else MAX_SPEED
+def linear_directions():
+    return {
+        "horizontal": (MAX_LINEAR_SPEED, HORIZONTAL_ACC_L),
+        "up": (min(MAX_LINEAR_SPEED, wide.POSITIVE[2][0]), wide.POSITIVE[2][1]),
+        "down": (min(MAX_LINEAR_SPEED, wide.NEGATIVE[2][0]), wide.NEGATIVE[2][1]),
+    }
+
+
+def _limits(a, b, speed, scale, *, straight, acc_j, acc_l=None):
+    dz = b[2] - a[2]
+    direction = "horizontal" if abs(dz) <= wide.HOLD_NOISE[2] else ("up" if dz > 0 else "down")
+    linear_speed, default_acc = linear_directions()[direction]
+    cap = linear_speed if straight else MAX_SPEED
     if type(speed) is not int or not 1 <= speed <= cap:
-        raise ValueError(f"速度应为 1–{cap}% 的整数")
-    if abs(b[2] - a[2]) > wide.HOLD_NOISE[2]:
-        vertical_cap, acc = wide.POSITIVE[2] if b[2] > a[2] else wide.NEGATIVE[2]
-        if straight:
-            cap = min(cap, vertical_cap)
+        kind = (
+            {"horizontal": "水平直线", "down": "下降直线", "up": "上升直线"}[direction]
+            if straight
+            else "关节"
+        )
+        raise ValueError(f"{kind}速度应为 1–{cap}% 的整数，未自动降速")
+    if straight:
+        if acc_j is not None:
+            raise ValueError("AccJ 仅适用于关节运动")
+        if acc_l is not None and (type(acc_l) is not int or not 1 <= acc_l <= default_acc):
+            raise ValueError(f"该方向的直线加速度 AccL 应为 1–{default_acc}% 的整数")
+        acc = default_acc if acc_l is None else acc_l
     else:
-        acc = 5
-    if straight and acc_j is not None:
-        raise ValueError("AccJ 仅适用于关节运动")
-    acc = wide.acceleration(acc_j, acc)
+        if acc_l is not None:
+            raise ValueError("AccL 仅适用于 TCP 直线运动")
+        acc = wide.acceleration(acc_j, default_acc)
     # Only a deliberately reduced commissioning scale limits the distance.
     if scale < 1 and any(
         abs(x - y) > distance * scale + 1e-12 for x, y, distance in zip(a, b, wide.TRAVEL)
     ):
         raise ValueError("超出当前单步调试范围，请缩短行程")
-    return min(speed, cap), acc
+    return speed, acc
 
 
-def validate_move(goal, anchor, state, hold, area, speed, scale=1.0, *, straight=False, acc_j=None):
+def validate_move(
+    goal, anchor, state, hold, area, speed, scale=1.0, *, straight=False, acc_j=None, acc_l=None
+):
     """Reconstruct an authorized move from local feedback, never a browser path."""
     if not area or anchor is None or hold is None:
         raise ValueError("需要已核实的点到点运动范围和起点")
@@ -118,7 +146,7 @@ def validate_move(goal, anchor, state, hold, area, speed, scale=1.0, *, straight
     measured = m.measured(m.start_positions(state))
     a = wide.held_position(measured, hold)
     b = m.checked(goal)
-    ratio, acc = _limits(a, b, speed, scale, straight=straight, acc_j=acc_j)
+    ratio, acc = _limits(a, b, speed, scale, straight=straight, acc_j=acc_j, acc_l=acc_l)
     if ratio != speed or m.near(measured, b):
         raise ValueError("目标行程或速度不符合当前限制")
     if not wide.path_allowed(anchor, measured, b, hold, area):
@@ -152,13 +180,13 @@ def timeout(a, b, speed, straight=False):
     return min(180.0, max(5.0, 2.5 + seconds * 160 / speed))
 
 
-def plan(start, target, area, speed, scale=1.0, *, straight=False, acc_j=None):
+def plan(start, target, area, speed, scale=1.0, *, straight=False, acc_j=None, acc_l=None):
     a, b = m.checked(start), m.checked(target)
     if not area:
         raise ValueError("未启用点位控制")
     if m.near(a, b):
         raise ValueError("目标已在当前到位容差内")
-    ratio, acc = _limits(a, b, speed, scale, straight=straight, acc_j=acc_j)
+    ratio, acc = _limits(a, b, speed, scale, straight=straight, acc_j=acc_j, acc_l=acc_l)
     if not wide.path_allowed(a, a, b, a, area):
         raise ValueError("目标不在上层指定的同一工作区内")
     return Target(tuple(b), ratio, acc, linear.plan(a, b, area) if straight else None)

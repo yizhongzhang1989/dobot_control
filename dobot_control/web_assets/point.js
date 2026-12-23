@@ -79,12 +79,12 @@ export function setupPoint(ui, cart, preview) {
 
   for (const kind of ['point', 'tcp']) {
     const tcp = kind === 'tcp';
-    const { input: speed } = ratioControl(
+    const { input: speed, set: setSpeed } = ratioControl(
       $(kind + '-options'), kind + '-speed', tcp ? '直线速度' : '联动速度',
-      tcp ? '直线指令速度 SpeedL' : '关节指令速度 SpeedJ', tcp ? 20 : 100, 10, invalidate,
+      tcp ? '直线指令速度 SpeedL' : '关节指令速度 SpeedJ', 1, 1, invalidate,
     );
     controls[kind] = {
-      speed,
+      speed, setSpeed,
       summary: $(kind + '-summary'),
       check: $(kind === 'point' ? 'point-preview' : 'cart-preview'),
       run: $(kind === 'point' ? 'point-execute' : 'execute-cart'),
@@ -92,6 +92,30 @@ export function setupPoint(ui, cart, preview) {
   }
   const acceleration = jointAcceleration(ui, $('point-options'), 'point-acc', '联动加速度', invalidate);
   $('point-options').onchange = reviewJointEdit;
+  let manualAccL = false;
+  const linearAcc = ratioControl(
+    $('tcp-options'), 'tcp-acc', '直线加速度', '直线加速度 AccL', 1, 1, () => {
+      manualAccL = true;
+      resetAcc.hidden = false;
+      invalidate();
+    },
+  );
+  const resetAcc = elem('button', '恢复自动', 'link');
+  resetAcc.type = 'button';
+  resetAcc.id = 'tcp-acc-auto';
+  resetAcc.hidden = linearAcc.row.hidden = true;
+  resetAcc.onclick = () => {
+    manualAccL = false;
+    resetAcc.hidden = true;
+    invalidate();
+    update('tcp');
+  };
+  linearAcc.row.append(resetAcc);
+  const automaticLabel = linearAcc.row.querySelector('output');
+  const canSetAccL = () => ui.has('linear_acceleration') &&
+    Number.isInteger(ui.info?.point_limits?.max_linear_acceleration) &&
+    ui.info.point_limits.max_linear_acceleration >= 1 &&
+    ui.info.point_limits.max_linear_acceleration <= 100;
 
   const increments = $('tcp-increments');
   const step = elem('select');
@@ -157,7 +181,8 @@ export function setupPoint(ui, cart, preview) {
     const payload =
       kind === 'point'
         ? { positions: si(inputs.map(number)), acc_j: acceleration.value() }
-        : { pose: pose(cart.map(number)), frame: $('cart-frame').value };
+        : { pose: pose(cart.map(number)), frame: $('cart-frame').value,
+            acc_l: manualAccL && canSetAccL() ? linearAcc.input.valueAsNumber : undefined };
     const started = performance.now();
     const plan = await request('point-preview', { ...payload, speed_j: speed.valueAsNumber });
     if (seq !== version || !canReview(ui.state)) return;
@@ -168,9 +193,17 @@ export function setupPoint(ui, cart, preview) {
         (kind === 'tcp' && !plan.path?.length)) {
       throw Error('预检未返回单一目标，请刷新后重新检查');
     }
+    if (kind === 'tcp' && (
+      plan.speed_j !== speed.valueAsNumber ||
+      (plan.speed_l != null && plan.speed_l !== speed.valueAsNumber) ||
+      (payload.acc_l != null && plan.acc_l !== payload.acc_l) ||
+      (canSetAccL() && (!Number.isInteger(plan.acc_l) || plan.acc_l < 1 ||
+        plan.acc_l > ui.info.point_limits.max_linear_acceleration))
+    )) throw Error('控制器返回的直线速度或加速度与请求不符，请核对目标。');
     review = { ...plan, kind };
-    const acc = plan.acc_j == null ? '' : ' · 加速度 ' + plan.acc_j + '%';
-    summary.append(elem('strong', expected + ' · 速度 ' + plan.speed_j + '%' + acc));
+    const acc = kind === 'tcp' ? plan.acc_l : plan.acc_j;
+    const suffix = acc == null ? '' : ' · 加速度 ' + acc + '%';
+    summary.append(elem('strong', expected + ' · 速度 ' + plan.speed_j + '%' + suffix));
     summary.append(elem('div', '终点  ' + joints(plan.positions)));
     if (kind === 'tcp') {
       const tip = extensionHint(plan.start, plan.positions);
@@ -203,16 +236,37 @@ export function setupPoint(ui, cart, preview) {
     if (!enabled() || !s || !limits) return;
     if (source !== s.instance_id) {
       source = s.instance_id;
+      manualAccL = false;
+      resetAcc.hidden = true;
       sliders.forEach((row, i) => row.limits(bounds(ui, false, i)));
       $('point-bounds').textContent = limits.revision + '：' + sliders.map(({ unit }, i) =>
         axisLabels[i] + ' ' + fixed(limits.lower[i] / factors[i], 1) + '…' +
         fixed(limits.upper[i] / factors[i], 1) + unit).join(' · ');
-      controls.point.speed.max = limits.max_speed;
-      controls.tcp.speed.max = limits.max_linear_speed ?? 20;
-      for (const { speed } of Object.values(controls)) paintRange(speed);
+      for (const [kind, cap] of [['point', limits.max_speed], ['tcp', limits.max_linear_speed]]) {
+        const { speed, setSpeed } = controls[kind];
+        const initial = speed.max === '1' ? 10 : speed.valueAsNumber;
+        speed.max = Number.isInteger(cap) && cap > 0 ? cap : 1;
+        setSpeed(Math.min(initial, Number(speed.max)));
+      }
       sync();
     }
     if (review && !matches(review)) invalidate('预检已失效，请重新检查');
+    const adjustable = canSetAccL();
+    if (manualAccL && (!adjustable || linearAcc.input.valueAsNumber > limits.max_linear_acceleration)) {
+      manualAccL = false;
+      resetAcc.hidden = true;
+      invalidate('加速度范围已变化，请重新检查');
+    }
+    linearAcc.row.hidden = !adjustable;
+    if (adjustable) {
+      linearAcc.input.max = limits.max_linear_acceleration;
+      linearAcc.input.disabled = resetAcc.disabled = !!(ui.busy || s.motion || s.streaming);
+      if (!manualAccL) {
+        const planned = review?.kind === 'tcp' ? review.acc_l : null;
+        linearAcc.set(planned ?? Math.min(5, limits.max_linear_acceleration));
+        automaticLabel.textContent = planned == null ? '自动' : '自动 ' + planned + '%';
+      }
+    }
     if (panel !== 'tcp' && panel !== 'point') return;
     for (const el of [
       ...inputs,
@@ -250,7 +304,9 @@ export function setupPoint(ui, cart, preview) {
       summary.textContent = '执行中 · ' + s.motion.interpolation;
     else if (!review && summary.textContent.startsWith('执行中')) summary.replaceChildren();
     if (panel === 'tcp') {
-      $('cart-availability').textContent = 'MovL 直线插补 · 偏移按钮只修改目标。';
+      $('cart-availability').textContent = adjustable
+        ? 'MovL · 直线加速度自动按方向选取，也可手动调节。'
+        : 'MovL · 当前控制器自动设置直线加速度。';
       $('jog-tcp').hidden = !ui.has('native_jog');
     }
   }

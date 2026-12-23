@@ -68,6 +68,7 @@ class Controller(Motions, Configuration):
             and sample.get("point_motion")
             and sample.get("wide_motion")
         )
+        self.linear_acceleration = self.point_allowed and sample.get("linear_acceleration") is True
         self.surveyed = sample.get("workspace_spec") is not None
         self.jog_allowed = self.point_allowed and sample.get("native_jog") is True
         self.workspace = point.workspace_for(sample.get("workspace_spec"), host, self.point_allowed)
@@ -141,6 +142,8 @@ class Controller(Motions, Configuration):
                         "movel",
                     ]
                 )
+            if self.linear_acceleration:
+                capabilities.append("linear_acceleration")
             if self.jog_allowed:
                 capabilities.append("native_jog")
             if self._lines_supported:
@@ -177,7 +180,11 @@ class Controller(Motions, Configuration):
                     efforts="MActual (vendor units)" if self.hardware else "simulated",
                 ),
                 hardware_step_limit=self._steps() if self.hardware else None,
-                point_limits=point.limits(self.workspace) if self.point_allowed else None,
+                point_limits=point.limits(
+                    self.workspace, linear_acceleration=self.linear_acceleration
+                )
+                if self.point_allowed
+                else None,
                 vertical_stroke=self.stroke.snapshot() if self.stroke else None,
                 goal_timeout=self.parameters.values.get("motion.goal_timeout", 5.0),
                 joint_goal_tolerances=self.parameters.values.get(

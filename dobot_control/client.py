@@ -20,13 +20,17 @@ class M1RosClient(RosRobotClient):
             "firmware_mode", dict(action="clear_fault", review=review, confirmed=True), timeout=6.0
         )
 
-    def preview_point(self, *, speed_j, positions=None, pose=None, frame="base", acc_j=None):
+    def preview_point(
+        self, *, speed_j, positions=None, pose=None, frame="base", acc_j=None, acc_l=None
+    ):
         """Review a joint endpoint or TCP pose, without submitting any motion."""
         if not self.server_instance:
             self.info()
         target = dict(speed_j=speed_j, positions=positions, pose=pose, frame=frame)
         if acc_j is not None:
             target["acc_j"] = acc_j
+        if acc_l is not None:
+            target["acc_l"] = acc_l
         return self._rpc("preview_cartesian_path", {"point_target": target})
 
     def submit_point(self, review):

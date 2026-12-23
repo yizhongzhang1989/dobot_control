@@ -32,6 +32,7 @@ WIDE = {
 # Distinct operation range; a single-axis ticket cannot be upgraded to coordinated motion.
 WIDE.update({500 + speed: (0, speed) for speed in range(1, point.MAX_SPEED + 1)})
 LINEAR = {600 + speed: (0, speed) for speed in range(1, point.MAX_LINEAR_SPEED + 1)}
+SINGLE_LINEAR = frozenset(LINEAR)
 WIDE.update(LINEAR)
 _MOVE_CODES = {(axis, speed, op in LINEAR): op for op, (axis, speed) in WIDE.items()}
 PATH_START = {800 + speed: (0, speed) for speed in range(1, 6)}
@@ -42,6 +43,8 @@ MOVES = frozenset((MOVE, *WIDE))
 # Base operation IDs are below 1000. Bind the optional AccJ to the same
 # signed ticket without adding a writable, persistent hardware parameter.
 ACC_STRIDE = 1000
+# Older managers reject this distinct tag instead of interpreting AccL as AccJ.
+LINEAR_ACC_TAG = 100
 # A jog ticket binds one native direction; updates only renew that same jog.
 JOG = {
     720 + i: axis + sign
@@ -163,10 +166,15 @@ def verify(changes, key, expected_epoch):
     mac = m.vector(changes[MAC])
     encoded, identifier, epoch, expires = ticket
     acc_j, op = divmod(encoded, ACC_STRIDE)
+    acc_l = None
+    if op in SINGLE_LINEAR and acc_j > LINEAR_ACC_TAG:
+        acc_l = int(acc_j - LINEAR_ACC_TAG)
+        acc_j = 0
     generation = cancel_generation()
     if (
         encoded != int(encoded)
         or not 0 <= acc_j <= wide.MAX_ACC_J
+        or (acc_l is not None and not 1 <= acc_l <= point.MAX_ACC_L)
         or (acc_j and (op not in MOVES or op in LINEAR))
         or (
             op not in (ENABLE, DISABLE, *RECOVERY_OPS, ADOPT_STOP, ATTACH, UPDATE, RELEASE)
@@ -184,11 +192,19 @@ def verify(changes, key, expected_epoch):
         )
     ):
         raise RuntimeError("invalid or expired hardware authorization")
-    return int(op), int(identifier), expires, target, generation, int(acc_j) or None
+    return int(op), int(identifier), expires, target, generation, int(acc_j) or None, acc_l
 
 
 def _authorize(
-    transport, operation, target, valid_until=None, *, cancel_epoch=None, source=None, acc_j=None
+    transport,
+    operation,
+    target,
+    valid_until=None,
+    *,
+    cancel_epoch=None,
+    source=None,
+    acc_j=None,
+    acc_l=None,
 ):
     """Request-local, monotonic, non-replayable proof; never renew or retry here."""
 
@@ -236,6 +252,15 @@ def _authorize(
             raise RuntimeError("报警或设备状态已改变，请重新确认")
         key = alarm_key(key, source)
     epoch = state["firmware_epoch"]
+    if acc_l is not None:
+        if (
+            operation not in SINGLE_LINEAR
+            or acc_j is not None
+            or type(acc_l) is not int
+            or not 1 <= acc_l <= point.MAX_ACC_L
+        ):
+            raise ValueError("Invalid single MovL AccL")
+        operation += ACC_STRIDE * (LINEAR_ACC_TAG + acc_l)
     if acc_j is not None:
         operation += ACC_STRIDE * wide.acceleration(acc_j, None)
     identifier, changes = _signed_parameters(
@@ -341,6 +366,7 @@ def authorize_target(
     cancel_epoch=None,
     straight=False,
     start_path=False,
+    acc_l=None,
 ):
     operation = MOVE
     if straight and wide_axis != 0:
@@ -351,6 +377,8 @@ def authorize_target(
         operation = _MOVE_CODES.get((wide_axis, speed_j, straight))
         if operation is None:
             raise ValueError("Unknown M1 Pro axis or speed")
+    if acc_l is not None and (not straight or start_path):
+        raise ValueError("AccL requires a single linear endpoint")
     if straight and acc_j is not None:
         raise ValueError("AccJ requires a joint endpoint")
     if start_path:
@@ -364,6 +392,7 @@ def authorize_target(
         valid_until,
         cancel_epoch=cancel_epoch,
         acc_j=acc_j,
+        acc_l=acc_l,
     )
 
 

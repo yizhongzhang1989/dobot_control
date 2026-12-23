@@ -109,7 +109,9 @@ class Motions(JogControl, LinePath):
                 "wide_joint", m.start_positions(state), q, self._generation, wide=move
             )
 
-    def _preview_point(self, *, speed_j, positions=None, pose=None, frame="base", acc_j=None):
+    def _preview_point(
+        self, *, speed_j, positions=None, pose=None, frame="base", acc_j=None, acc_l=None
+    ):
         with self._lock:
             if not self.point_allowed:
                 raise RuntimeError("此控制器未开放点到点运动")
@@ -129,6 +131,8 @@ class Motions(JogControl, LinePath):
                     and abs(sum(goal[i] - start[i] for i in (0, 1, 3))) > 1e-7
                 ):
                     raise ValueError("偏心 TCP 旋转时不能保证直线，请保持 R 不变或切换法兰")
+            if acc_l is not None and not self.linear_acceleration:
+                raise ValueError("当前驱动未声明直线加速度能力")
             target = point.plan(
                 start,
                 goal,
@@ -137,6 +141,7 @@ class Motions(JogControl, LinePath):
                 self.parameters.values["motion.step_scale"],
                 straight=pose is not None,
                 acc_j=acc_j,
+                acc_l=acc_l,
             )
             valid_s = 30
             token = uuid.uuid4().hex
@@ -150,6 +155,8 @@ class Motions(JogControl, LinePath):
                 target,
             )
             endpoint = dict(positions=target.goal, speed_j=target.speed, acc_j=target.acc_j)
+            if target.line:
+                endpoint.update(speed_l=target.speed, acc_l=target.acceleration)
             return dict(
                 plan_id=token,
                 instance_id=self.instance,
@@ -195,6 +202,7 @@ class Motions(JogControl, LinePath):
                 self.parameters.values["motion.step_scale"],
                 straight=linear,
                 acc_j=target.acc_j,
+                acc_l=target.acceleration if linear and self.linear_acceleration else None,
             )
             return self._submit(
                 "point", m.start_positions(s), list(target.goal), self._generation, wide=move
@@ -399,6 +407,11 @@ class Motions(JogControl, LinePath):
                 start_path=task["kind"] == "line_path",
                 speed_j=task.get("speed_j"),
                 acc_j=task.get("acc_j") if jtc else None,
+                acc_l=task.get("acc_j")
+                if self.linear_acceleration
+                and task["kind"] == "point"
+                and task.get("interpolation") == "MovL"
+                else None,
                 cancel_epoch=cancel_epoch,
             )
             with self._lock:
@@ -476,6 +489,7 @@ class Motions(JogControl, LinePath):
                         self.parameters.values["motion.step_scale"],
                         straight=wide.line is not None,
                         acc_j=wide.acceleration if not wide.line else None,
+                        acc_l=wide.acceleration if wide.line and self.linear_acceleration else None,
                     )
                 elif wide:
                     WideMove.validate(

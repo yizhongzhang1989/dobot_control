@@ -355,7 +355,7 @@ class Backend:
         if changes.get(admission.TICKET) and changes[admission.TICKET][0] == admission.CLEAR_ERROR:
             alarm_state = self.device.read()
             key = admission.alarm_key(key, admission.fault_context(alarm_state))
-        op, identifier, expires, target, generation, acc_j = admission.verify(
+        op, identifier, expires, target, generation, acc_j, acc_l = admission.verify(
             changes, key, self._epoch
         )
         if op in admission.PATH_NEXT:
@@ -449,6 +449,7 @@ class Backend:
                         speed_j,
                         straight=op in admission.LINEAR,
                         acc_j=acc_j,
+                        acc_l=acc_l,
                     )
                 else:
                     move = wide.WideMove.validate(
@@ -1097,6 +1098,7 @@ class Backend:
             wide_motion=self.wide_allowed,
             point_motion=self.point_allowed,
             linear_path=self.point_allowed,
+            linear_acceleration=self.point_allowed,
             native_jog=self.jog_allowed,
             workspace_spec=self.workspace_spec,
             wide_anchor=self.wide_anchor,
