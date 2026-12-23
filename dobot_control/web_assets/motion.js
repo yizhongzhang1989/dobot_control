@@ -86,7 +86,6 @@ export function setupMotion(ui) {
       paintRange(range);
     });
   }
-  let handleTool = 'xyz';
   const handles = createHandles(
     () => !ui.busy && !ui.state?.motion && !ui.state?.streaming,
     (_, values) => {
@@ -105,23 +104,15 @@ export function setupMotion(ui) {
   function showHandles() {
     const visible = tab === 'tcp' && ui.tab === 'control' && ui.state?.tcp_pose &&
       (!physical() || point.enabled());
-    $('drag-tools').hidden = !visible;
     const values = cart.map(el => el.valueAsNumber);
     let goal = null;
-    if (visible && handleTool !== 'off') {
+    if (visible) {
       if (!cartDraft) goal = xyzr(draftPose());
       else if (values.every(Number.isFinite))
         goal = reference() ? xyzr(relative(pose(values), ref())) : values;
     }
-    handles.show(ui.viewer, handleTool, goal);
-    for (const b of $$('[data-handle]'))
-      b.setAttribute('aria-pressed', String(b.dataset.handle === handleTool));
+    handles.show(ui.viewer, goal);
   }
-  for (const button of $$('[data-handle]'))
-    button.onclick = () => {
-      handleTool = button.dataset.handle;
-      showHandles();
-    };
   const canMove = () => ui.authorized && ui.state?.command_ready && !ui.busy && !ui.state?.streaming;
   const available = (cap) => canMove() && ui.has(cap);
   const jog = setupJog(ui, canMove, update);
@@ -431,8 +422,7 @@ export function setupMotion(ui) {
     const s = ui.state;
     if (!s || !ui.info) {
       jog.release();
-      handles.show(ui.viewer, 'off', null);
-      $('drag-tools').hidden = true;
+      handles.show(ui.viewer, null);
       point.invalidate();
       rehearsal.suspend();
       wide.disconnect();

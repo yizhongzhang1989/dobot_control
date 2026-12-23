@@ -626,7 +626,6 @@ main {
 #tcp-handles g:hover .axis, #tcp-handles g:focus-visible .axis { stroke-width:6; }
 #tcp-handles text { fill:white; stroke:none; font:bold 12px var(--mono); text-anchor:middle; dominant-baseline:central; }
 #tcp-handles .knob { fill:currentColor; stroke:white; stroke-width:2; }
-#drag-tools { margin:12px 0; }
 #cart-ranges label { display:grid;grid-template-columns:24px minmax(0,1fr);gap:8px;align-items:center;margin:7px 0; }
 #cart-ranges input { width:100%;margin:0; }
 .point-row input:invalid { border-color:var(--red,#bc3535); }

@@ -12,7 +12,7 @@ export function createHandles(begin, change, finish) {
     parent.append(el);
     return el;
   };
-  let viewer, mode, target, gesture;
+  let viewer, target, gesture;
   const axes = cartLabels.map((name, i) => {
     const group = node(svg, 'g', { 'data-axis': name, 'aria-label': '拖动 TCP ' + name });
     node(group, 'title').textContent = i === 3 ? '绕基座 Z 轴旋转 TCP' : '沿基座 ' + name + ' 轴拖动';
@@ -77,6 +77,9 @@ export function createHandles(begin, change, finish) {
         };
     return { group, line, hit, tip, marker };
   });
+  // Keep the rotation ring behind the arrows so crossing lines do not
+  // intercept translation drags when both controls are visible together.
+  svg.prepend(axes[3].group);
   function cancel(done = false) {
     if (!gesture) return;
     const g = gesture;
@@ -97,14 +100,13 @@ export function createHandles(begin, change, finish) {
       return [u - x, v - y];
     });
     for (const [i, part] of axes.entries()) {
-      const show = mode === (i === 3 ? 'yaw' : 'xyz');
       const [ax, ay] = basis[i % 3],
         [bx, by] = basis[1];
       const size = Math.hypot(ax, ay);
       const side = i === 3 && Math.abs(ax * by - ay * bx) < 0.15 * size * Math.hypot(bx, by);
       // When viewed edge-on use a screen-facing dial instead of a collapsed ellipse.
-      part.group.style.display = show && (i === 3 || size > 0.08) ? '' : 'none';
-      if (!show || (size <= 0.08 && i !== 3)) continue;
+      part.group.style.display = i === 3 || size > 0.08 ? '' : 'none';
+      if (size <= 0.08 && i !== 3) continue;
       let path, end;
       if (i < 3) {
         const u = ax / size,
@@ -115,8 +117,8 @@ export function createHandles(begin, change, finish) {
         end = at(82);
         part.basis = [x, y, ax, ay, bx, by];
       } else {
-        const scale = 69 / Math.max(size, Math.hypot(bx, by));
-        const [a, b, c, d] = side ? [64, 0, 0, -64] : [ax * scale, ay * scale, bx * scale, by * scale];
+        const scale = 110 / Math.max(size, Math.hypot(bx, by));
+        const [a, b, c, d] = side ? [110, 0, 0, -110] : [ax * scale, ay * scale, bx * scale, by * scale];
         const at = (t) => [x + a * Math.cos(t) + c * Math.sin(t), y + b * Math.cos(t) + d * Math.sin(t)];
         path = 'M' + Array.from({ length: 65 }, (_, k) => at((k * Math.PI) / 32)).join('L') + 'Z';
         end = at(target[3] * rad);
@@ -129,11 +131,10 @@ export function createHandles(begin, change, finish) {
   }
   return {
     cancel,
-    show(v, tool, values) {
-      if (v !== viewer || tool !== mode || !values) cancel();
+    show(v, values) {
+      if (v !== viewer || !values) cancel();
       if (viewer && viewer !== v) viewer.onProject = null;
       viewer = v;
-      mode = tool;
       target = values;
       if (viewer) viewer.onProject = draw;
       svg.toggleAttribute('hidden', !target || !viewer);

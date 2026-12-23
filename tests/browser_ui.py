@@ -85,7 +85,9 @@ def exercise_browser(port, client):
             assert not page.locator("#drag-follow, #follow-hold, #drag-live").count()
             click("[data-motion=tcp]")
             assert not page.locator("#jog-tcp").is_visible()
-            click("[data-handle=yaw]")
+            assert not page.locator("[data-handle], #drag-tools").count()
+            for axis in ("X", "Y", "Z", "R"):
+                assert page.locator(f"[data-axis={axis}] circle").is_visible()
             ring = page.locator("[data-axis=R] circle").bounding_box()
             x, y = ring["x"] + ring["width"] / 2, ring["y"] + ring["height"] / 2
             initial = client.query_state()["positions"]
