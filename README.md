@@ -7,6 +7,8 @@ ROS 2 Humble / Ubuntu 22.04 / Python 3.10。四轴 SCARA 的控制、仿真和�
 
 真机 Dashboard 的关节定位、精调单步和单轴大行程通过原生
 `joint_trajectory_controller`（JTC）提交单个终点。可逐次设置关节加速度 AccJ（1–100%）。
+TCP 单目标 MovL 的 SpeedL 和 AccL 同样支持 1–100%，默认速度保持 10%，
+未指定加速度时仍按方向使用 3% 或 5%。
 固件完成单段插补，应用核对回执与实际停稳。接口约定见[关节单点 Action](docs/ros2-control.md#真机关节单点-action)。
 
 真机 30004 反馈接收、二进制解码、时序检测及逐帧测速使用 C++17 原生扩展。

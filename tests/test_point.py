@@ -85,11 +85,8 @@ def test_full_model_workspace_and_direct_low_moves():
         target = point.plan(a, b, area, requested, straight=straight)
         assert target.goal == tuple(b) and bool(target.line) == straight
         assert target.speed == requested
-    assert point.plan(b, a, area, 12, straight=True).speed == 12
-    with pytest.raises(ValueError, match="1–12%"):
-        point.plan(b, a, area, 20, straight=True)
-    with pytest.raises(ValueError, match="1–5%"):
-        point.plan(a, b, area, 10, straight=True)
+    assert point.plan(b, a, area, 100, straight=True).speed == 100
+    assert point.plan(a, b, area, 100, straight=True).speed == 100
     for v in [-1, 0, True, 101, 1.5]:
         with pytest.raises(ValueError):
             point.plan(start, goal, area, v)
@@ -215,13 +212,50 @@ def test_separate_tcp_ratios_require_exact_direction_and_type():
     ]:
         default = point.plan(start, goal, area, speed, straight=True)
         assert (default.speed, default.acceleration) == (speed, acc)
-        for value in (1, acc):
+        for value in (1, acc, 30, 100):
             manual = point.plan(start, goal, area, speed, straight=True, acc_l=value)
             assert manual.acceleration == value and manual.acc_j is None
-        for value in (0, True, 1.0, acc + 1, "1"):
+        for value in (0, True, 1.0, 101, "1"):
             with pytest.raises(ValueError, match="AccL"):
                 point.plan(start, goal, area, speed, straight=True, acc_l=value)
         with pytest.raises(ValueError, match="未自动降速"):
-            point.plan(start, goal, area, speed + 1, straight=True)
+            point.plan(start, goal, area, 101, straight=True)
     with pytest.raises(ValueError, match="AccL"):
         point.plan(a, b, area, 20, acc_l=2)
+
+
+@pytest.mark.parametrize("axis", range(4))
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_full_tcp_range_preserves_requested_ratios_and_signed_identity(paired_env, axis, sign):
+    from dobot_control import admission
+
+    start = m.si([-25, 70, 150, 5])
+    xyzr = list(m.xyzr(m.fk(start)))
+    xyzr[axis] += sign * (0.01 if axis < 3 else 0.05)
+    goal = m.ik(m.pose(*xyzr), start)
+    area = point.workspace_for(None, None, True)
+    key = admission.load_key()
+    for speed in range(1, 101):
+        acc = 101 - speed  # independent control, including both extremes
+        target = point.plan(start, goal, area, speed, straight=True, acc_l=acc)
+        assert (target.speed, target.acceleration) == (speed, acc)
+        operation = admission._MOVE_CODES[(0, speed, True)]
+        encoded = operation + (admission.LINEAR_ACC_TAG + acc) * admission.ACC_STRIDE
+        _, changes = admission._signed_parameters(key, 42, encoded, target.goal)
+        op, _, _, actual, _, acc_j, acc_l = admission.verify(changes, key, 42)
+        assert admission.LINEAR[op] == (0, speed)
+        assert actual == list(target.goal) and acc_j is None and acc_l == acc
+        changes[admission.TICKET][0] += admission.ACC_STRIDE
+        with pytest.raises(RuntimeError, match="authorization"):
+            admission.verify(changes, key, 42)
+    limits = point.limits(area, linear_acceleration=True)
+    assert limits["max_linear_speed"] == limits["max_linear_acceleration"] == 100
+    assert all(
+        v["max_speed_l"] == v["max_acc_l"] == 100 for v in limits["linear_directions"].values()
+    )
+    assert not set(admission.SINGLE_LINEAR).intersection(
+        set(admission.JOG)
+        | set(admission.PATH_START)
+        | set(admission.PATH_NEXT)
+        | {admission.UPDATE, admission.RELEASE}
+    )

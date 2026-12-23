@@ -68,6 +68,7 @@ class Device:
         self.jog_stop_reply = True
         self.defer_jog_reply = False
         self.speed_scaling = 100
+        self.linear_ratios = (50, 50)
         self.speed_delay = 0
         self.jog_velocity = None
         self.bad_solution = False
@@ -111,6 +112,10 @@ class Device:
                             if self.target_override is not None:
                                 struct.pack_into("<4d", data, 192, *m.native(self.target_override))
                             struct.pack_into("<d", data, 64, self.speed_scaling)
+                            # Per-command overrides apply during the move; idle
+                            # feedback returns to the controller defaults.
+                            if self.mode == 7:
+                                data[1019], data[1021] = self.linear_ratios
                             if self.mode == 11 and self.jog_velocity:
                                 struct.pack_into("<4d", data, 480, *self.jog_velocity)
                             if samples is not self.velocity_samples:
@@ -218,6 +223,13 @@ class Device:
                         if not self.jog_reply:
                             continue
                     elif cmd.startswith(("JointMovJ(", "MovL(")):
+                        if cmd.startswith("MovL("):
+                            options = dict(
+                                part.split("=")
+                                for part in cmd.rstrip(")").split(",")
+                                if "=" in part
+                            )
+                            self.linear_ratios = (int(options["SpeedL"]), int(options["AccL"]))
                         if not self.ack_without_start:
                             self.mode = 7
                         if self.vertical_fixture:

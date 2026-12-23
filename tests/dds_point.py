@@ -485,6 +485,49 @@ def arrivals(device, robot, task, review):
 
 
 @pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
+def test_tcp_full_rate_wire_feedback_lowering_and_stop(wide_dashboard):
+    device, robot, _ = wide_dashboard
+    robot.enable()
+    try:
+        info = robot.info()
+        assert "linear_acceleration" in info["capabilities"]
+        assert info["point_limits"]["max_linear_speed"] == 100
+        assert info["point_limits"]["max_linear_acceleration"] == 100
+        for i, (speed, acc) in enumerate(
+            [(1, 1), (15, 30), (30, 50), (50, 30), (75, 60), (100, 100), (30, 12), (1, 1)]
+        ):
+            goal = device.q.copy()
+            goal[2] += 0.01 if i % 2 == 0 else -0.01
+            review = robot.preview_point(pose=m.fk(goal), speed_j=speed, acc_l=acc)
+            receipt = robot.submit_point(review)
+            assert receipt["status"] == "accepted", receipt
+            wait(lambda: device.mode == 7)
+            wait(
+                lambda: robot.query_state()["linear_speed_ratio"] == speed
+                and robot.query_state()["linear_acceleration_ratio"] == acc
+            )
+            arrivals(device, robot, receipt["motion"], review)
+            measured = robot.motion(receipt["motion_id"])["measured_speeds"]
+            assert measured["samples"] > 0 and measured["override_seen"], measured
+            assert (measured["speed_l"], measured["acc_l"]) == (speed, acc)
+            assert robot.submit_point(review)["status"] == "rejected"
+        goal = device.q.copy()
+        goal[2] += 0.01
+        review = robot.preview_point(pose=m.fk(goal), speed_j=100, acc_l=100)
+        task = robot.submit_point(review)["motion"]
+        wait(lambda: device.mode == 7)
+        robot.stop()
+        assert robot.motion(task["id"])["status"] == "cancelled"
+        assert not robot.query_state()["command_ready"]
+        assert sum(cmd.startswith("MovL(") for _, cmd in device.log) == 9
+        assert robot.submit_point(review)["status"] == "rejected"
+    finally:
+        device.mode = 5
+        robot.stop()
+        robot.disable()
+
+
+@pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
 @browser_only
 def test_disable_during_browser_point_stops_once_without_waiting_for_arrival(wide_dashboard):
     from playwright.sync_api import sync_playwright
@@ -799,12 +842,12 @@ def test_low_and_extended_targets_reach_firmware_once_and_stop_cancels_current_m
             before = len(device.log)
             if command == "MovL":
                 with pytest.raises(RuntimeError, match="ROS REJECTED"):
-                    robot.preview_point(**request, speed_j=20)
+                    robot.preview_point(**request, speed_j=101)
                 with pytest.raises(RuntimeError, match="ROS REJECTED"):
-                    robot.preview_point(**request, speed_j=5, acc_l=4)
+                    robot.preview_point(**request, speed_j=5, acc_l=101)
                 assert not any(port == 30003 for port, _ in device.log[before:])
-            review = robot.preview_point(**request, speed_j=100 if command == "JointMovJ" else 5)
-            assert review["speed_j"] == (100 if command == "JointMovJ" else 5)
+            review = robot.preview_point(**request, speed_j=100)
+            assert review["speed_j"] == 100
             assert not review["motion_authorized"] and review["positions"] == pytest.approx(target)
             receipt = robot.submit_point(review)
             assert receipt["status"] == "accepted", receipt
@@ -903,7 +946,7 @@ def test_point_dashboard_uses_same_approved_endpoints(wide_dashboard, tmp_path):
             assert m.native(typed["positions"]) == pytest.approx([-33, 65, 65, 80])
             speed = page.locator("#point-speed")
             assert speed.input_value() == "10" and speed.get_attribute("max") == "100"
-            assert page.locator("#tcp-speed").get_attribute("max") == "20"
+            assert page.locator("#tcp-speed").get_attribute("max") == "100"
             second = auto_review(lambda: speed.press("End"))
             assert second["speed_j"] == second["acc_j"] == 100
             with page.expect_response("**/api/point-preview"):
@@ -947,6 +990,17 @@ def test_point_dashboard_uses_same_approved_endpoints(wide_dashboard, tmp_path):
             assert sum(cmd.startswith("MovL(") for _, cmd in device.log) == 1
             after = m.xyzr(m.fk(device.q))
             assert after == pytest.approx([before[0] + 0.005, *before[1:]], abs=2e-6)
+            # Both sliders reach the protocol maximum; check the complete
+            # browser -> ROS -> driver -> wire path, not just the HTML range.
+            page.locator("#copy-pose").click()
+            page.get_by_role("button", name="Z −", exact=True).click()
+            page.locator("#tcp-speed").press("End")
+            slider.press("End")
+            tcp = preview("#cart-preview")
+            assert (tcp["speed_l"], tcp["acc_l"]) == (100, 100)
+            page.wait_for_function("()=>!document.querySelector('#execute-cart').disabled")
+            execute("#execute-cart", tcp)
+            assert sum(cmd.startswith("MovL(") for _, cmd in device.log) == 2
             assert not errors
         finally:
             browser.close()

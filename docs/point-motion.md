@@ -11,7 +11,7 @@ ros2 launch dobot_control control.launch.py backend:=hardware namespace:=/m1pro 
 1. 「运动控制 → 关节 → 目标定位」输入 J1/J2/J3/J4 绝对位置，或拖动滑块。
    「TCP 移动」输入 X/Y/Z/R 或用偏移按钮修改目标。单位为 mm 和 °。坐标按基座或参考系解释，
    使用已选 TCP 的变换求法兰位姿，再在当前肘位求逆解并核对正解。偏移按钮不发运动。
-2. 选择联动速度 1–100% 或 TCP 直线速度 1–20%（默认均为 10%）。关节定位另有「联动加速度」
+2. 选择联动速度 1–100% 或 TCP 直线速度 1–100%（默认均为 10%）。关节定位另有「联动加速度」
    1–100%，未手动选择时沿用原设置：J3 下降 3%，其他 5%。关节定位会自动核对编辑后的目标，
    也可点击「核对目标」查看插补方式、指令比例、关节终点和虚拟轨迹。核对空间后点击「执行」。
    目标、倍率、起点、坐标、配置、连接、实例或指令代次变化时旧预检失效。每次预检只可使用一次，有效期 30 秒。
@@ -34,12 +34,16 @@ ros2 launch dobot_control control.launch.py backend:=hardware namespace:=/m1pro 
 
 | 方向 | SpeedL | AccL（自动值） |
 |---|---|---|
-| 水平 | 1–20% | 1–5%（5%） |
-| 上升 | 1–12% | 1–5%（5%） |
-| 下降 | 1–5% | 1–3%（3%） |
+| 水平 | 1–100% | 1–100%（5%） |
+| 上升 | 1–100% | 1–100%（5%） |
+| 下降 | 1–100% | 1–100%（3%） |
+
+上述范围对应四轴 TCP/IP 协议的单段 SpeedL/AccL 百分比；默认速度仍为 10%，
+默认加速度见表。调高可选上限不会改变已经选择的值，也不会自动执行。
+实际速度还受设备全局倍率、加速距离和固件规划影响，100% 指令不等于恒定最大线速度。
 
 只有硬件管理器支持且控制器声明 `linear_acceleration` 时，页面才显示独立的
-「直线加速度」控件。未手动指定时按方向选择，点击「恢复自动」取消手动值。
+「直线加速度」控件，范围为 1–100%。未手动指定时按方向选择，点击「恢复自动」取消手动值。
 更改速度或加速度必须重新预检。TCP 预检仍兼容既有 `speed_j` 请求字段，
 可选 `acc_l` 只适用于单段 MovL；回执中的 `speed_l`、`acc_l` 是实际计划值，
 不代表运行反馈。关节定位的 `acc_j` 不能与之混用，连续路径不接受该覆盖。
@@ -59,7 +63,7 @@ ros2 launch dobot_control control.launch.py backend:=hardware namespace:=/m1pro 
 另一页面可以全局停止；停止、超时或故障不自动续跑。结果未知只查询原动作，不能重放。
 
 ROS 接口使用 `M1RosClient.preview_point(positions=q, speed_j=10, acc_j=5)` 和
-`preview_point(pose=tcp, frame="base", speed_j=10)`，参数 `speed_j` 在 TCP 模式映射为 SpeedL。
+`preview_point(pose=tcp, frame="base", speed_j=10, acc_l=5)`，参数 `speed_j` 在 TCP 模式映射为 SpeedL。
 核对返回的 `interpolation`、`positions`、`speed_j` 和关节模式的 `acc_j` 后使用 `submit_point(review)`。
 省略 `acc_j` 时使用方向默认值。倍率只绑定本次目标，不改写全局参数。TCP 不接受 `acc_j`。
 为兼容旧客户端，`segments` 只包含该目标；直线采样 `path` 仅用于校验和显示。

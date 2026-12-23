@@ -6,9 +6,9 @@ import math
 from . import linear, model as m, wide
 
 MAX_SPEED = 100
-MAX_LINEAR_SPEED = 20
+MAX_LINEAR_SPEED = 100
 HORIZONTAL_ACC_L = 5
-MAX_ACC_L = max(HORIZONTAL_ACC_L, wide.POSITIVE[2][1], wide.NEGATIVE[2][1])
+MAX_ACC_L = 100
 
 
 def workspace_for(spec, host, enabled):
@@ -28,7 +28,9 @@ def limits(area, *, linear_acceleration=False):
         max_linear_acceleration=MAX_ACC_L if linear_acceleration else None,
         linear_directions={
             key: dict(
-                max_speed_l=speed, default_acc_l=acc, max_acc_l=acc if linear_acceleration else None
+                max_speed_l=speed,
+                default_acc_l=acc,
+                max_acc_l=MAX_ACC_L if linear_acceleration else None,
             )
             for key, (speed, acc) in linear_directions().items()
         },
@@ -100,8 +102,8 @@ def target_for(model, start, *, positions=None, pose=None, frame="base"):
 def linear_directions():
     return {
         "horizontal": (MAX_LINEAR_SPEED, HORIZONTAL_ACC_L),
-        "up": (min(MAX_LINEAR_SPEED, wide.POSITIVE[2][0]), wide.POSITIVE[2][1]),
-        "down": (min(MAX_LINEAR_SPEED, wide.NEGATIVE[2][0]), wide.NEGATIVE[2][1]),
+        "up": (MAX_LINEAR_SPEED, wide.POSITIVE[2][1]),
+        "down": (MAX_LINEAR_SPEED, wide.NEGATIVE[2][1]),
     }
 
 
@@ -120,8 +122,8 @@ def _limits(a, b, speed, scale, *, straight, acc_j, acc_l=None):
     if straight:
         if acc_j is not None:
             raise ValueError("AccJ 仅适用于关节运动")
-        if acc_l is not None and (type(acc_l) is not int or not 1 <= acc_l <= default_acc):
-            raise ValueError(f"该方向的直线加速度 AccL 应为 1–{default_acc}% 的整数")
+        if acc_l is not None and (type(acc_l) is not int or not 1 <= acc_l <= MAX_ACC_L):
+            raise ValueError(f"直线加速度 AccL 应为 1–{MAX_ACC_L}% 的整数")
         acc = default_acc if acc_l is None else acc_l
     else:
         if acc_l is not None:
