@@ -11,6 +11,43 @@ from dobot_control.frames import FrameModel
 from dobot_control.ros2_launch import robot_description
 
 
+def test_full_path_tickets_bind_all_rates_and_do_not_collide(paired_env):
+    from dobot_control import admission, line_path
+
+    start = m.si([-25, 70, 150, 5])
+    goal = start.copy()
+    goal[2] -= 0.01
+    key = admission.load_key()
+    all_path = set(admission.PATH_START) | set(admission.PATH_NEXT)
+    assert len(all_path) == 300
+    assert not set(admission.PATH_START).intersection(admission.PATH_NEXT)
+    other = (
+        set(admission.SINGLE_LINEAR) | set(admission.JOG) | {admission.UPDATE, admission.RELEASE}
+    )
+    for op in admission._MOVE_CODES.values():
+        for acc in range(1, 101):
+            tag = acc + admission.LINEAR_ACC_TAG if op in admission.SINGLE_LINEAR else acc
+            other.add(op + admission.ACC_STRIDE * tag)
+    assert not all_path.intersection(other)
+    for speed in range(1, 101):
+        move = line_path.leg(start, goal, speed, wide.MODEL_WORKSPACE)
+        assert f"SpeedL={speed}," in move.command()
+        for op in [
+            admission._PATH_START_CODES[speed],
+            admission._PATH_NEXT_CODES[speed, False],
+            admission._PATH_NEXT_CODES[speed, True],
+        ]:
+            _, changes = admission._signed_parameters(key, 42, op, goal)
+            decoded, _, _, q, _, acc_j, acc_l = admission.verify(changes, key, 42)
+            assert decoded == op and q == goal and acc_j is acc_l is None
+            changes[admission.TICKET][0] += 1
+            with pytest.raises(RuntimeError, match="authorization"):
+                admission.verify(changes, key, 42)
+    for bad in (0, 101, True, 50.0):
+        with pytest.raises(ValueError):
+            line_path.leg(start, goal, bad, wide.MODEL_WORKSPACE)
+
+
 def test_official_visuals_preserve_controller_kinematics():
     xml = ET.fromstring(robot_description())
     meshes = xml.findall("link/visual/geometry/mesh")

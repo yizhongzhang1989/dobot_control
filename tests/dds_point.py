@@ -122,7 +122,15 @@ def test_linear_path_one_claim_measured_turns_and_no_replay(wide_dashboard, case
         start = device.q.copy()
         goal = start.copy()
         goal[2] -= 0.01
-        plan = robot.preview_lines([dict(positions=q, speed=3) for q in [goal, start, goal, start]])
+        assert robot.info()["linear_path_limits"]["max_speed_l"] == 100
+        rates = [100, 1, 30, 100]
+        plan = robot.preview_lines(
+            [
+                dict(positions=q, speed=s)
+                for q, s in zip([goal, start, goal, start], rates, strict=True)
+            ]
+        )
+        assert [r["speed_l"] for r in plan["planned_ratios"]] == rates
         receipt = robot.submit_lines(plan)
         assert receipt["status"] == "accepted", receipt
         mid = receipt["motion_id"]
@@ -159,6 +167,13 @@ def test_linear_path_one_claim_measured_turns_and_no_replay(wide_dashboard, case
         seen.extend(report["completed"])
         assert report["status"] == "succeeded", report
         assert len(seen) == 4
+        commands = [c for _, c in device.log if c.startswith("MovL(")]
+        for row, speed, command in zip(seen, rates, commands, strict=True):
+            assert f"SpeedL={speed}," in command
+            measured = row["measured_speeds"]
+            assert measured["source"] == "30004" and measured["samples"] > 0
+            assert measured["override_seen"] is True
+            assert measured["speed_l"] == speed
         assert all(
             m.near(row["positions"], q)
             for row, q in zip(seen, [goal, start, goal, start], strict=True)

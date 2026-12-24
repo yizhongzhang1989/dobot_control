@@ -658,11 +658,26 @@ class Backend:
 
         try:
             s = guard()
+            if not hasattr(staged, "measured_previous"):
+                self._finish_meter()
+                staged.measured_previous = task.get("measured_speeds")
+            capture = MotionSpeeds(task["id"], s, (staged.move.speed, staged.move.acceleration))
+            capture.window.linear = True
+            self.device.motion_speeds = capture
             staged.exchange.send_once(send_before=staged.expires, guard=guard)
         except _AwaitMeasurement:
+            if hasattr(staged, "measured_previous"):
+                self.device.motion_speeds = None
             return
-        previous = dict(positions=s["positions"], timestamp_ms=s["timestamp_ms"])
-        self._finish_meter()
+        except Exception:
+            if hasattr(staged, "measured_previous"):
+                self.device.motion_speeds = None
+            raise
+        previous = dict(
+            positions=s["positions"],
+            timestamp_ms=s["timestamp_ms"],
+            measured_speeds=staged.measured_previous,
+        )
         move = staged.move
         self._exchange = staged.exchange
         self._next_line = None
@@ -1098,6 +1113,7 @@ class Backend:
             wide_motion=self.wide_allowed,
             point_motion=self.point_allowed,
             linear_path=self.point_allowed,
+            linear_path_full_speed=self.point_allowed,
             linear_acceleration=self.point_allowed,
             native_jog=self.jog_allowed,
             workspace_spec=self.workspace_spec,

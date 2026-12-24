@@ -9,6 +9,11 @@ ROS 2 Humble / Ubuntu 22.04 / Python 3.10。四轴 SCARA 的控制、仿真和�
 `joint_trajectory_controller`（JTC）提交单个终点。可逐次设置关节加速度 AccJ（1–100%）。
 TCP 单目标 MovL 的 SpeedL 和 AccL 同样支持 1–100%，默认速度保持 10%，
 未指定加速度时仍按方向使用 3% 或 5%。
+连续 `linear_path` 的每段 SpeedL 同样支持 1–100%，通过
+`info.linear_path_limits` 查询实际加载驱动的能力；旧驱动仍只声明其原有 1–5%。
+请求仍为逐段 `positions/speed`，未增加隐式降速或全局倍率修改；加速度沿用方向默认值。
+逐段完成记录（含末段）携带独立的 30004 `measured_speeds`，`override_seen` 表示
+反馈是否命中过本段请求倍率，缺测时不以请求值冒充读回。停止和心跳失效不续发。
 固件完成单段插补，应用核对回执与实际停稳。接口约定见[关节单点 Action](docs/ros2-control.md#真机关节单点-action)。
 
 真机 30004 反馈接收、二进制解码、时序检测及逐帧测速使用 C++17 原生扩展。

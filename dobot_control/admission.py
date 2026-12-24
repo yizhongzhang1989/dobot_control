@@ -37,10 +37,18 @@ WIDE.update(LINEAR)
 _MOVE_CODES = {(axis, speed, op in LINEAR): op for op, (axis, speed) in WIDE.items()}
 PATH_START = {800 + speed: (0, speed) for speed in range(1, 6)}
 PATH_NEXT = {base + speed: (speed, base == 820) for base in (810, 820) for speed in range(1, 6)}
+# Keep legacy 1..5 tickets; extended IDs cannot overlap single-point AccJ/AccL.
+# Older drivers reject these tags. Never reinterpret them as a different motion.
+PATH_START.update({201000 + speed: (0, speed) for speed in range(6, 101)})
+PATH_NEXT.update(
+    {base + speed: (speed, base == 203000) for base in (202000, 203000) for speed in range(6, 101)}
+)
+_PATH_START_CODES = {speed: op for op, (_, speed) in PATH_START.items()}
+_PATH_NEXT_CODES = {pair: op for op, pair in PATH_NEXT.items()}
 LINEAR.update(PATH_START)
 WIDE.update(PATH_START)
 MOVES = frozenset((MOVE, *WIDE))
-# Base operation IDs are below 1000. Bind the optional AccJ to the same
+# Single-point base operation IDs are below 1000. Bind optional AccJ to the same
 # signed ticket without adding a writable, persistent hardware parameter.
 ACC_STRIDE = 1000
 # Older managers reject this distinct tag instead of interpreting AccL as AccJ.
@@ -166,6 +174,8 @@ def verify(changes, key, expected_epoch):
     mac = m.vector(changes[MAC])
     encoded, identifier, epoch, expires = ticket
     acc_j, op = divmod(encoded, ACC_STRIDE)
+    if encoded in PATH_START or encoded in PATH_NEXT:
+        acc_j, op = 0, encoded
     acc_l = None
     if op in SINGLE_LINEAR and acc_j > LINEAR_ACC_TAG:
         acc_l = int(acc_j - LINEAR_ACC_TAG)
@@ -382,9 +392,9 @@ def authorize_target(
     if straight and acc_j is not None:
         raise ValueError("AccJ requires a joint endpoint")
     if start_path:
-        if not straight or not 1 <= speed_j <= 5:
-            raise ValueError("Path requires a low-speed linear first leg")
-        operation = 800 + speed_j
+        if not straight or type(speed_j) is not int or speed_j not in _PATH_START_CODES:
+            raise ValueError("Path requires a linear first leg with SpeedL 1..100%")
+        operation = _PATH_START_CODES[speed_j]
     return _authorize(
         transport,
         operation,
@@ -397,12 +407,12 @@ def authorize_target(
 
 
 def authorize_next_line(transport, epoch, target, speed, last, cancel_epoch):
-    if type(speed) is not int or not 1 <= speed <= 5 or type(last) is not bool:
+    if type(speed) is not int or not 1 <= speed <= 100 or type(last) is not bool:
         raise ValueError("Invalid line continuation")
     _, changes = _signed_parameters(
         load_key(),
         epoch,
-        (820 if last else 810) + speed,
+        _PATH_NEXT_CODES[speed, last],
         m.checked(target),
         cancel_epoch=cancel_epoch,
     )

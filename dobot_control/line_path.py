@@ -10,9 +10,22 @@ from . import admission, linear, model as m, point, protocol, wide
 PULSE_TIMEOUT = 0.75
 
 
+def limits(max_speed=100):
+    return dict(
+        protocol="positions_speed_v1",
+        min_speed_l=1,
+        max_speed_l=max_speed,
+        min_legs=2,
+        max_legs=512,
+        acc_l_selectable=False,
+        acceleration_mode="direction_defaults",
+        cp=0,
+    )
+
+
 def leg(start, goal, speed, area, scale=1.0):
-    if type(speed) is not int or not 1 <= speed <= 5:
-        raise ValueError("MovL path speed must be 1..5%")
+    if type(speed) is not int or not 1 <= speed <= point.MAX_LINEAR_SPEED:
+        raise ValueError(f"MovL path speed must be 1..{point.MAX_LINEAR_SPEED}%")
     target = point.plan(start, goal, area, speed, scale, straight=True)
     if target.speed != speed or abs(target.line.end[3] - target.line.start[3]) > sum(m.HOLD_NOISE):
         raise ValueError("MovL path requires constant unwrapped yaw")
@@ -70,6 +83,8 @@ class LinePath:
             if not isinstance(item, dict) or set(item) != {"positions", "speed"}:
                 raise ValueError("Expected explicit positions and speed for each leg")
             goal = m.checked(item["positions"])
+            if type(item["speed"]) is not int or not 1 <= item["speed"] <= self._line_max_speed:
+                raise ValueError(f"Loaded driver supports path SpeedL 1..{self._line_max_speed}%")
             move = leg(previous, goal, item["speed"], self.workspace, scale)
             moves.append(move)
             previous = goal
@@ -89,6 +104,7 @@ class LinePath:
                 interpolation="MovL",
                 motion_authorized=False,
                 collision_checked=False,
+                planned_ratios=[dict(speed_l=m.speed, acc_l=m.acceleration, cp=0) for m in moves],
             )
 
     def _start_lines(self, token):
@@ -196,7 +212,11 @@ class LinePath:
             if i != len(self._lines) - 1 or not m.near(data["positions"], move.target):
                 raise RuntimeError("Unconfirmed final line")
             self._line_records.append(
-                dict(positions=data["positions"], timestamp_ms=data["timestamp_ms"])
+                dict(
+                    positions=data["positions"],
+                    timestamp_ms=data["timestamp_ms"],
+                    measured_speeds=fw.get("measured_speeds"),
+                )
             )
             self._finish("succeeded")
             return
