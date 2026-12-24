@@ -11,7 +11,8 @@ import secrets
 import threading
 import time
 
-from . import admission, model as m, protocol, wide, point
+from . import admission, curve_admission, model as m, protocol, wide, point
+from .curve_backend import NativeCurveBackend
 
 # Retain the original import path for existing ROS integrations.
 from .admission import (
@@ -54,7 +55,7 @@ class _AwaitMeasurement(RuntimeError):
     """No bytes were sent; recheck the pending endpoint on the next write tick."""
 
 
-class Backend:
+class Backend(NativeCurveBackend):
     """Position SystemInterface binding. All distances, including joint3, use SI."""
 
     def __init__(self, config):
@@ -136,6 +137,7 @@ class Backend:
         self._permit = None
         self._prepared = None
         self._next_line = None
+        self._curve = self._curve_queue = None
         self._exchange = None
         self._input = "waiting"
         self._activation_hold = None
@@ -181,7 +183,10 @@ class Backend:
             }
         if not self.writable:
             return {}
-        return admission.parameter_schema()
+        schema = admission.parameter_schema()
+        if self.point_allowed:
+            schema.update(curve_admission.parameter_schema())
+        return schema
 
     def configure_stop_recovery(self, changes):
         """The manager may only stage a signed stop if its generic fault latch is set."""
@@ -349,6 +354,9 @@ class Backend:
             if not m.near(self.q, self.reference) or any(abs(v) > 1.0e-6 for v in self.dq):
                 raise RuntimeError("wait for simulated joints to settle")
             self.rate_limits = limits
+            return
+        if curve_admission.PAYLOAD in changes:
+            self._configure_curve(changes)
             return
         key = self.key
         alarm_state = None
@@ -838,6 +846,9 @@ class Backend:
             return
         if s["robot_mode"] not in (5, 7):
             raise RuntimeError(f"运动期间控制器模式改变：RobotMode={s['robot_mode']}")
+        if self._task.get("curve"):
+            self._monitor_curve(s)
+            return
         task = self._task
         if not task["start_observed"] and (
             s["robot_mode"] == 7
@@ -908,6 +919,8 @@ class Backend:
             self._settled = None
 
     def _failure(self, reason):
+        if self._curve_queue is not None:
+            self._curve_queue.cancel()
         if self.native_jog is not None:
             self.native_jog.release()
             if self.native_jog.started is not None and not self._task["stop_confirmed"]:
@@ -1118,6 +1131,7 @@ class Backend:
             linear_path=self.point_allowed,
             linear_path_full_speed=self.point_allowed,
             linear_path_acceleration=self.point_allowed,
+            native_curve_path=self.point_allowed,
             linear_acceleration=self.point_allowed,
             native_jog=self.jog_allowed,
             workspace_spec=self.workspace_spec,
@@ -1342,6 +1356,10 @@ class Backend:
             prepared.wait_for_reply(expires)
 
     def _cancel_exchange(self):
+        if self._curve_queue is not None:
+            self._curve_queue.cancel()
+            self._curve_queue = None
+        self._curve = None
         if self._next_line is not None:
             self._next_line.cancel()
             self._next_line = None
@@ -1395,6 +1413,9 @@ class Backend:
         if self.native_jog:
             self.reference = q
             self.native_jog.write(q, self._monitor_jog)
+            return
+        if self._task.get("curve"):
+            self._command_curve(q)
             return
         if self._next_line is not None and tuple(q) == self._next_line.move.target:
             self._next_line.claimed = True

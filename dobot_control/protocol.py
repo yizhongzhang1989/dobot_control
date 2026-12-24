@@ -356,9 +356,14 @@ def joint_command(q, speed=1, acceleration=1, *, blend=0):
     return f"JointMovJ({_joint_args(q)},SpeedJ={speed},AccJ={acceleration},CP={blend})"
 
 
-def linear_command(xyzr_si, speed, acceleration):
+def linear_command(xyzr_si, speed, acceleration, *, blend=0):
     args = cartesian_args(xyzr_si)
-    return f"MovL({args},User=0,Tool=0,SpeedL={speed},AccL={acceleration},CP=0)"
+    return f"MovL({args},User=0,Tool=0,SpeedL={speed},AccL={acceleration},CP={blend})"
+
+
+def arc_command(via_xyzr_si, xyzr_si, speed, acceleration, *, blend=0):
+    via, end = cartesian_args(via_xyzr_si), cartesian_args(xyzr_si)
+    return f"Arc({via},{end},User=0,Tool=0,SpeedL={speed},AccL={acceleration},CP={blend})"
 
 
 def cartesian_args(xyzr_si):

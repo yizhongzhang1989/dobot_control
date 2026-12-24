@@ -153,7 +153,7 @@ class LinePath:
             cursor, stamp = pulse["cursor"], pulse["stamp_ns"]
             if (
                 not task
-                or task["kind"] != "line_path"
+                or task["kind"] not in ("line_path", "curve_path")
                 or task["id"] != self._line_id
                 or type(cursor) is not int
                 or not 0 <= cursor <= len(self._line_records)

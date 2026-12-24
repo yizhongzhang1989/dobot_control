@@ -88,11 +88,23 @@ class Configuration:
         angular_speed=0.05,
         point_target=None,
         lines=None,
+        native_segments=None,
+        native_start=None,
         waypoints=None,
         xyzr_si=None,
     ):
-        if sum(v is not None for v in (poses, point_target, waypoints, xyzr_si, lines)) != 1:
+        if (
+            sum(
+                v is not None
+                for v in (poses, point_target, waypoints, xyzr_si, lines, native_segments)
+            )
+            != 1
+        ):
             raise ValueError("Expected one preview request")
+        if native_segments is not None:
+            return self._preview_curves(native_segments, start=native_start)
+        if native_start is not None:
+            raise ValueError("Native start requires a native curve request")
         if lines is not None:
             return self._preview_lines(lines)
         if waypoints is not None or xyzr_si is not None:

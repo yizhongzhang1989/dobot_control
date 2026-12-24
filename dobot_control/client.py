@@ -51,6 +51,18 @@ class M1RosClient(RosRobotClient):
     def preview_lines(self, lines):
         return self._rpc("preview_cartesian_path", {"lines": lines})
 
+    def preview_curves(self, segments, *, start=None):
+        return self._rpc(
+            "preview_cartesian_path", {"native_segments": segments, "native_start": start}
+        )
+
+    def submit_curves(self, review):
+        return self._submit_once(lambda c: c._rpc("movel", {"curve_id": review["plan_id"]}))
+
+    def pulse_curves(self, motion_id, cursor):
+        pulse = dict(id=motion_id, cursor=cursor, stamp_ns=time.time_ns())
+        return self._rpc("movel", {"curve_pulse": pulse}, timeout=0.5)
+
     def submit_lines(self, review):
         return self._submit_once(lambda c: c._rpc("movel", {"path_id": review["plan_id"]}))
 

@@ -8,7 +8,8 @@ import uuid
 
 import numpy as np
 
-from . import admission, model as m, point
+from . import admission, curve_admission, model as m, point
+from .curve_path import CurvePath
 from .jog_control import JogControl
 from .hardware import FREEZE_LIMIT
 from .jtc import JointEndpoint
@@ -24,7 +25,7 @@ def duration_s(value):
     return value
 
 
-class Motions(JogControl, LinePath):
+class Motions(JogControl, LinePath, CurvePath):
     def _finish(self, status, error=""):
         if self.active:
             if status == "succeeded":
@@ -292,7 +293,32 @@ class Motions(JogControl, LinePath):
         plan = self.planner.trajectory(start, points, joint_names)
         return self._submit("trajectory", start, plan.positions[-1].tolist(), generation, plan)
 
-    def movel(self, pose=None, *, point_id=None, path_id=None, path_pulse=None, **options):
+    def movel(
+        self,
+        pose=None,
+        *,
+        point_id=None,
+        path_id=None,
+        path_pulse=None,
+        curve_id=None,
+        curve_pulse=None,
+        **options,
+    ):
+        if curve_id is not None or curve_pulse is not None:
+            if (
+                pose is not None
+                or point_id is not None
+                or path_id is not None
+                or path_pulse is not None
+                or options
+                or (curve_id is not None and curve_pulse is not None)
+            ):
+                raise ValueError("Expected only one native curve operation")
+            return (
+                self._start_curves(curve_id)
+                if curve_id is not None
+                else self._pulse_lines(curve_pulse)
+            )
         if path_id is not None or path_pulse is not None:
             if (
                 pose is not None
@@ -398,23 +424,33 @@ class Motions(JogControl, LinePath):
                 if not m.near(self._origin, m.start_positions(data)):
                     raise RuntimeError("Start changed before hardware authorization")
                 deadline = self._started + 1.2
-            ticket = admission.authorize_target(
-                self.transport,
-                goal,
-                valid_until=deadline,
-                wide_axis=axis,
-                straight=task.get("interpolation") == "MovL",
-                start_path=task["kind"] == "line_path",
-                speed_j=task.get("speed_j"),
-                acc_j=task.get("acc_j") if jtc else None,
-                acc_l=task.get("acc_j")
-                if (
-                    (self.linear_acceleration and task["kind"] == "point")
-                    or (self._line_acceleration and task["kind"] == "line_path")
+            ticket = (
+                curve_admission.authorize(
+                    self.transport,
+                    self._origin,
+                    self._curve_segments,
+                    valid_until=deadline,
+                    cancel_epoch=cancel_epoch,
                 )
-                and task.get("interpolation") == "MovL"
-                else None,
-                cancel_epoch=cancel_epoch,
+                if task["kind"] == "curve_path"
+                else admission.authorize_target(
+                    self.transport,
+                    goal,
+                    valid_until=deadline,
+                    wide_axis=axis,
+                    straight=task.get("interpolation") == "MovL",
+                    start_path=task["kind"] == "line_path",
+                    speed_j=task.get("speed_j"),
+                    acc_j=task.get("acc_j") if jtc else None,
+                    acc_l=task.get("acc_j")
+                    if (
+                        (self.linear_acceleration and task["kind"] == "point")
+                        or (self._line_acceleration and task["kind"] == "line_path")
+                    )
+                    and task.get("interpolation") == "MovL"
+                    else None,
+                    cancel_epoch=cancel_epoch,
+                )
             )
             with self._lock:
                 current()
@@ -480,7 +516,7 @@ class Motions(JogControl, LinePath):
                 ):
                     raise RuntimeError("接入期间位置变化，未发送目标")
                 check_path(attached)
-                if kind == "point":
+                if kind in ("point", "curve_path"):
                     point.validate_move(
                         goal,
                         attached["wide_anchor"],
@@ -581,7 +617,7 @@ class Motions(JogControl, LinePath):
                     segment_positions=list(self._goal),
                     completed=[],
                 )
-        if self.active["kind"] == "line_path":
+        if self.active["kind"] in ("line_path", "curve_path"):
             self._line_id = self.active["id"]
             self._hardware_timeout = 2 + sum(
                 point.timeout(x.start, x.target, x.speed, True) for x in self._lines
@@ -591,6 +627,8 @@ class Motions(JogControl, LinePath):
                 positions=list(self._lines[-1].target),
                 duration=self._hardware_timeout,
             )
+            if self.active["kind"] == "curve_path":
+                self.active["interpolation"] = "native_curve_v1"
         self._dispatch_thread = threading.Thread(
             target=self._handoff,
             args=(self.active, self._generation, move.axis if move else None, cancel_epoch),
@@ -607,7 +645,10 @@ class Motions(JogControl, LinePath):
         elapsed = now - self._started
         if self.hardware:
             task = data.get("firmware_motion", {})
-            if self.active["kind"] == "line_path" and now - self._line_pulse >= PULSE_TIMEOUT:
+            if (
+                self.active["kind"] in ("line_path", "curve_path")
+                and now - self._line_pulse >= PULSE_TIMEOUT
+            ):
                 raise RuntimeError("Linear path client heartbeat expired")
             if elapsed > self._hardware_timeout:
                 raise RuntimeError("Firmware result timeout; verify stop")
@@ -620,6 +661,9 @@ class Motions(JogControl, LinePath):
             if task.get("id") != self._ticket:
                 if now - self._dispatched > 0.5:
                     raise RuntimeError("Firmware motion identity mismatch")
+                return
+            if self.active["kind"] == "curve_path":
+                self._advance_curves(data, now, task)
                 return
             if self.active["kind"] == "line_path":
                 self._advance_lines(data, now, task)
