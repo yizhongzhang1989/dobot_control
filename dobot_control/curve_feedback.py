@@ -11,6 +11,8 @@ import threading
 
 from . import curved, linear, model as m, wide
 
+FEEDBACK_WINDOW = 64
+
 
 def projection(move, q):
     point = linear.flange(q)
@@ -222,8 +224,17 @@ class CurveFeedback:
             **{k: sorted(rates[k]) for k in ("speed_l", "acc_l", "override_seen")},
         )
 
-    def snapshot(self):
+    def current_segment(self):
         with self.lock:
+            return self.segment
+
+    def snapshot(self, *, window=None):
+        with self.lock:
+            start = 0 if window is None else max(0, self.segment - window)
+            end = len(self.records) if window is None else min(len(self.records), self.segment + 2)
             return dict(
-                segment=self.segment, fraction=self.fraction, records=copy.deepcopy(self.records)
+                segment=self.segment,
+                fraction=self.fraction,
+                record_offset=start,
+                records=copy.deepcopy(self.records[start:end]),
             )

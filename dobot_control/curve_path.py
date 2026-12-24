@@ -7,7 +7,16 @@ import uuid
 from . import curved, model as m, point, wide
 
 
-def limits():
+def loaded_capacity(state):
+    # Original native_curve_v1 managers have a fixed 512-segment capacity.
+    # Updating only the application must not advertise more than that driver.
+    value = state.get("native_curve_max_segments", 512)
+    if type(value) is not int or value < 2:
+        raise ValueError("Loaded native curve capacity must be an integer >= 2")
+    return min(value, curved.MAX_SEGMENTS)
+
+
+def limits(max_segments=curved.MAX_SEGMENTS):
     return dict(
         protocol="native_curve_v1",
         min_speed_l=1,
@@ -16,7 +25,7 @@ def limits():
         max_acc_l=100,
         acc_l_selectable=True,
         min_legs=2,
-        max_legs=512,
+        max_legs=max_segments,
         interpolation=["MovL", "Arc"],
         cp=[0, 100],
         constant_yaw=True,
@@ -29,6 +38,11 @@ class CurvePath:
         with self._lock:
             if not self.point_allowed or not self._curves_supported:
                 raise RuntimeError("Loaded manager does not support native_curve_v1")
+            if isinstance(segments, list) and len(segments) > self._curve_max_segments:
+                raise ValueError(
+                    f"Loaded manager supports at most {self._curve_max_segments} native curve "
+                    f"segments; received {len(segments)}"
+                )
             state = self.state()
             if problem := point.review_issue(state, 0.12) or wide.setup_issue(state):
                 raise RuntimeError(problem)
@@ -110,8 +124,16 @@ class CurvePath:
             native_queue=fw.get("native_queue"),
         )
         count = len(self._lines) if fw["status"] == "succeeded" else max(0, index - 1)
+        offset = feedback.get("record_offset", 0)
+        records = feedback["records"]
+        if type(offset) is not int or not 0 <= offset <= len(self._lines):
+            raise RuntimeError("Invalid native curve feedback offset")
+        if len(self._line_records) < count and not (
+            offset <= len(self._line_records) and count <= offset + len(records)
+        ):
+            raise RuntimeError("Native curve feedback window missed segments")
         for i in range(len(self._line_records), count):
-            record = feedback["records"][i]
+            record = records[i - offset]
             if record["segment"] != i:
                 raise RuntimeError("Native curve record order changed")
             endpoint = record["endpoint"] or {}

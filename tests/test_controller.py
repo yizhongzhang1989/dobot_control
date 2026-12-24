@@ -275,3 +275,47 @@ def test_web_switch_reads_pinned_snapshot_and_never_reuses_stale_state(connected
     unbound.server_instance = None
     with pytest.raises(RuntimeError, match="missing"):
         _feedback(unbound)
+
+
+@pytest.mark.parametrize("kind", ["curve_path", "line_path"])
+@pytest.mark.parametrize("count", [3, 601, 1024])
+def test_live_state_summarizes_paths_without_losing_queryable_evidence(controller, kind, count):
+    import json
+
+    c = controller
+    records = [
+        dict(segment=i, positions=[0.1, 0.6, 0.1, 0.2], measured_speeds=dict(samples=50))
+        for i in range(count)
+    ]
+    c.history["finished"] = dict(
+        id="finished",
+        kind=kind,
+        status="succeeded",
+        firmware_status="succeeded",
+        completed=records,
+        positions=[0.1, 0.6, 0.1, 0.2],
+        segments=count,
+    )
+    state = c.state()["last_motion"]
+    assert state["id"] == "finished" and state["status"] == "succeeded"
+    assert state["firmware_status"] == "succeeded" and state["completed_count"] == count
+    assert "completed" not in state and len(json.dumps(state)) < 512
+    state["positions"][0] = 0.9
+    result = c.motion("finished")
+    assert result["completed"] == records and result["positions"][0] == 0.1
+    result["completed"][0]["positions"][0] = 0.8
+    assert c.motion("finished")["completed"][0]["positions"][0] == 0.1
+
+
+@pytest.mark.parametrize("kind", ["curve_path", "line_path"])
+def test_live_path_summary_counts_observed_records_before_completion(controller, kind):
+    c = controller
+    with c._lock:
+        c.active = dict(id="running", kind=kind, status="running")
+        c._line_records = [dict(segment=i) for i in range(17)]
+        try:
+            state = c.state()["motion"]
+            assert state["completed_count"] == 17 and "completed" not in state
+            assert "completed" not in c.active
+        finally:
+            c.active = None

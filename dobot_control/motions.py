@@ -25,6 +25,18 @@ def duration_s(value):
     return value
 
 
+def motion_summary(task, *, completed_count=None):
+    """Bound live state; complete path evidence belongs to motion()/cursor reads."""
+    if task is None or task.get("kind") not in ("line_path", "curve_path"):
+        return copy.deepcopy(task)
+    return dict(
+        copy.deepcopy({k: v for k, v in task.items() if k != "completed"}),
+        completed_count=len(task.get("completed", []))
+        if completed_count is None
+        else completed_count,
+    )
+
+
 class Motions(JogControl, LinePath, CurvePath):
     def _finish(self, status, error=""):
         if self.active:

@@ -7,7 +7,11 @@ from robot_application_toolkit.circular_path import CircularArc
 
 from . import linear, model as m, protocol, wide
 
-MAX_SEGMENTS = 512
+# Complete reviewed path capacity, independent of the 16-command firmware
+# lookahead. 1,024 segments cover a 200-feature rounded route and fit the
+# existing 256 KiB ROS request envelope. The signed parameter uses at most
+# 12,292 doubles, below the hardware adapter's 65,536-element bound.
+MAX_SEGMENTS = 1024
 ROW_SIZE = 12
 
 
@@ -100,7 +104,8 @@ def plan(start, segments, area):
     """Validate all native segments before accepting an explicit curved-path request."""
     start = m.checked(start)
     if not isinstance(segments, list) or not 2 <= len(segments) <= MAX_SEGMENTS:
-        raise ValueError("Expected 2..512 native curve path segments")
+        count = len(segments) if isinstance(segments, list) else "non-list"
+        raise ValueError(f"Expected 2..{MAX_SEGMENTS} native curve path segments; received {count}")
     previous, moves = start, []
     for item in segments:
         required = {"positions", "speed", "acceleration", "cp"}

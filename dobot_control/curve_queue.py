@@ -12,6 +12,7 @@ import threading
 import time
 
 from . import protocol
+from .curved import MAX_SEGMENTS
 
 LOOKAHEAD = 16
 ACK_TIMEOUT = 0.4
@@ -19,7 +20,7 @@ ACK_TIMEOUT = 0.4
 
 class CurveQueue:
     def __init__(self, host, commands, *, connection=None):
-        if not 2 <= len(commands) <= 512:
+        if not 2 <= len(commands) <= MAX_SEGMENTS:
             raise ValueError("Expected a bounded, validated native path")
         self.commands = tuple(commands)
         self.payloads = tuple(command.encode("ascii") for command in commands)

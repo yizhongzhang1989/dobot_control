@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import admission, curve_admission, model as m, protocol, wide, point
+from . import admission, curve_admission, curved, model as m, protocol, wide, point
 from .curve_backend import NativeCurveBackend
 
 # Retain the original import path for existing ROS integrations.
@@ -1132,6 +1132,7 @@ class Backend(NativeCurveBackend):
             linear_path_full_speed=self.point_allowed,
             linear_path_acceleration=self.point_allowed,
             native_curve_path=self.point_allowed,
+            native_curve_max_segments=curved.MAX_SEGMENTS if self.point_allowed else 0,
             linear_acceleration=self.point_allowed,
             native_jog=self.jog_allowed,
             workspace_spec=self.workspace_spec,
@@ -1359,7 +1360,6 @@ class Backend(NativeCurveBackend):
         if self._curve_queue is not None:
             self._curve_queue.cancel()
             self._curve_queue = None
-        self._curve = None
         if self._next_line is not None:
             self._next_line.cancel()
             self._next_line = None
@@ -1367,6 +1367,7 @@ class Backend(NativeCurveBackend):
             self.native_jog.close()
             self.native_jog = None
         with self._mutex:
+            self._curve = None
             exchange = self._exchange or self._prepared
             self._exchange = self._prepared = None
             if self._task["status"] in _PENDING:

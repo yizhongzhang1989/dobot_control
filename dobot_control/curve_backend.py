@@ -5,7 +5,7 @@ import threading
 import time
 
 from . import admission, curve_admission, curved, model as m, point, protocol, wide
-from .curve_feedback import CurveFeedback
+from .curve_feedback import CurveFeedback, FEEDBACK_WINDOW
 from .curve_queue import CurveQueue, LOOKAHEAD
 
 
@@ -35,24 +35,28 @@ class NativeCurveBackend:
             or not m.near(start, self.reference, m.REST_RANGE)
         ):
             raise RuntimeError("Native curve requires the reviewed, claimed idle start")
-        moves = curved.plan(start, segments, self.workspace)
-        if m.near(moves[0].target, start):
+        if m.near(segments[0]["positions"], start):
             raise ValueError("First native curve endpoint is inside settling tolerance")
-        self._curve = CurveFeedback(moves, source)
+        # Keep the parameter callback bounded: full geometry validation runs
+        # in the existing preflight worker, before any firmware motion can be
+        # prepared. Holding the manager callback lock here starves state
+        # publication for large paths.
+        self._curve_request = (start, segments, source)
+        self._curve = None
         self._curve_queue = None
         self._exchange = self._prepared = None
         self._task = dict(
             id=identifier,
             status="prepared",
             error="",
-            positions=list(moves[-1].target),
+            positions=m.checked(segments[-1]["positions"]),
             curve=True,
             axis=0,
             segment=0,
             acknowledged=False,
             start_observed=False,
         )
-        self._curve_trigger = list(moves[0].target)
+        self._curve_trigger = list(segments[0]["positions"])
         self._start_q = list(start)
         self._input = "consumed"
         self._expires = expires
@@ -68,7 +72,7 @@ class NativeCurveBackend:
             None
         )
         self.device.wide_fault = None
-        self.device.wide_move = self._curve
+        self.device.wide_move = None
 
     def _curve_guard(self, *, initial=False):
         s = self.device.read()
@@ -96,10 +100,16 @@ class NativeCurveBackend:
                 raise RuntimeError("Native curve start changed in preflight")
         return s
 
-    def _prepare_curve(self, task):
+    def _prepare_curve(self, task, request):
         prepared = None
-        curve = self._curve
         try:
+            start, segments, source = request
+            curve = CurveFeedback(curved.plan(start, segments, self.workspace), source)
+            with self._mutex:
+                if self.closed or self._task is not task or task["status"] != "preflight":
+                    return
+                self._curve = curve
+                self.device.wide_move = curve
             self._reset_after_drag(task, self._expires)
             self._curve_guard(initial=True)
             first = curve.moves[0]
@@ -136,7 +146,9 @@ class NativeCurveBackend:
                 raise RuntimeError("Previous native preflight is still active")
             self.reference = q
             task["status"] = "preflight"
-            self._worker = threading.Thread(target=self._prepare_curve, args=(task,), daemon=True)
+            self._worker = threading.Thread(
+                target=self._prepare_curve, args=(task, self._curve_request), daemon=True
+            )
             self._worker.start()
             return
         if task["status"] not in ("preflight", "running"):
@@ -163,7 +175,7 @@ class NativeCurveBackend:
                 queue_running_at_send=s["queue_running"],
             )
         self._curve_guard()
-        segment = self._curve.snapshot()["segment"]
+        segment = self._curve.current_segment()
         self._curve.allow(min(len(self._curve.moves), segment + LOOKAHEAD))
         self._curve_queue.write(segment, guard=self._curve_guard, send_before=self._deadline)
 
@@ -175,7 +187,7 @@ class NativeCurveBackend:
         if now >= self._deadline:
             raise RuntimeError("Native curve completion timed out")
         task = self._task
-        progress = self._curve.snapshot()
+        progress = self._curve.snapshot(window=FEEDBACK_WINDOW)
         task.update(
             native_queue=queue,
             curve_feedback=progress,

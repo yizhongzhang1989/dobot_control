@@ -2,11 +2,12 @@
 
 from contextlib import closing
 import socket
+import threading
 import time
 
 import pytest
 
-from dobot_control import admission, curve_admission
+from dobot_control import admission, curve_admission, curved
 from dobot_control.ros2_hardware import Backend
 from curve_device import CurveDevice
 from test_curved import path
@@ -110,4 +111,60 @@ def test_withdrawn_start_and_rejected_arc_cannot_be_success(native_device):
         with pytest.raises(RuntimeError):
             wait_motion(robot, segments[0]["positions"], lambda t: t["status"] == "succeeded")
         assert not native_device.started
+        robot.stop()
+
+
+@pytest.mark.parametrize("withdrawal", ["stop", "generation", "expiry"])
+def test_geometry_worker_cannot_outlive_its_start_authority(native_device, monkeypatch, withdrawal):
+    entered, resume = threading.Event(), threading.Event()
+    original = curved.plan
+
+    def delayed_plan(*args):
+        entered.set()
+        assert resume.wait(2)
+        return original(*args)
+
+    monkeypatch.setattr(curved, "plan", delayed_plan)
+    with closing(backend()) as robot:
+        enable(robot)
+        segments = submit(robot)
+        assert not entered.is_set()  # parameter callback only authenticates/stages
+        goal = segments[0]["positions"]
+        try:
+            robot.command(goal)
+            assert entered.wait(1)
+            # Status publication stays available while planning is pending.
+            assert robot.read()["firmware_motion"]["status"] == "preflight"
+            assert not native_device.started
+            if withdrawal == "stop":
+                robot.stop()
+            elif withdrawal == "generation":
+                admission.cancel_pending()
+            else:
+                robot._expires = time.monotonic() - 1
+        finally:
+            resume.set()
+            robot._worker.join(1)
+        assert not robot._worker.is_alive()
+        if withdrawal == "stop":
+            assert robot._curve is None and robot.device.wide_move is None
+        else:
+            with pytest.raises(RuntimeError):
+                wait_motion(robot, goal, lambda t: t["status"] == "succeeded")
+            robot.stop()
+        assert not native_device.started and not native_device.queue
+
+
+def test_entire_geometry_is_validated_before_first_firmware_command(native_device):
+    with closing(backend()) as robot:
+        enable(robot)
+        start, segments = path()
+        segments[-1]["speed"] = 0  # signed, but invalid at the end of the path
+        _, changes = curve_admission.signed(
+            admission.load_key(), robot.read()["firmware_epoch"], start, segments
+        )
+        robot.configure_parameters(changes)
+        with pytest.raises(ValueError, match="SpeedL"):
+            wait_motion(robot, segments[0]["positions"], lambda t: t["status"] == "succeeded")
+        assert not native_device.started and not native_device.queue
         robot.stop()

@@ -16,7 +16,7 @@ import uuid
 from . import admission, model as m, wide, point, line_path, curve_path
 from .configuration import Configuration
 from .hardware import STEP, FREEZE_LIMIT
-from .motions import Motions
+from .motions import Motions, motion_summary
 from .vertical import VerticalStroke
 
 
@@ -74,8 +74,12 @@ class Controller(Motions, Configuration):
         self.workspace = point.workspace_for(sample.get("workspace_spec"), host, self.point_allowed)
         self._point_plans = {}
         self._line_review = self._line_id = None
+        self._line_records = []
         self._curve_review = None
         self._curves_supported = self.point_allowed and sample.get("native_curve_path") is True
+        self._curve_max_segments = (
+            curve_path.loaded_capacity(sample) if self._curves_supported else 0
+        )
         self._lines_supported = bool(self.point_allowed and sample.get("linear_path"))
         self._line_max_speed = 100 if sample.get("linear_path_full_speed") is True else 5
         self._line_acceleration = sample.get("linear_path_acceleration") is True
@@ -178,7 +182,9 @@ class Controller(Motions, Configuration):
                 position_source="QActual" if self.hardware else "simulation",
                 trajectory_timing="firmware" if self.hardware else "ros2_control",
                 capabilities=capabilities,
-                native_curve_limits=curve_path.limits() if self._curves_supported else None,
+                native_curve_limits=curve_path.limits(self._curve_max_segments)
+                if self._curves_supported
+                else None,
                 linear_path_limits=line_path.limits(
                     self._line_max_speed, acceleration=self._line_acceleration
                 )
@@ -394,9 +400,9 @@ class Controller(Motions, Configuration):
                 rearm_outside_anchor=rearm,
                 outside_command_limits=limits,
                 enable_issue=enable_issue,
-                motion=copy.deepcopy(self.active),
+                motion=motion_summary(self.active, completed_count=len(self._line_records)),
                 streaming=self.jog_session is not None,
-                last_motion=copy.deepcopy(next(reversed(self.history.values()), None)),
+                last_motion=motion_summary(next(reversed(self.history.values()), None)),
                 stop_unconfirmed=self.stop_unconfirmed or bool(s.get("stop_unconfirmed")),
                 recovery_required=bool(self.fault or s.get("recovery_required")),
                 controllers=self._controllers,
