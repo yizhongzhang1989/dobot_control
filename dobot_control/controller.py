@@ -76,6 +76,7 @@ class Controller(Motions, Configuration):
         self._line_review = self._line_id = None
         self._lines_supported = bool(self.point_allowed and sample.get("linear_path"))
         self._line_max_speed = 100 if sample.get("linear_path_full_speed") is True else 5
+        self._line_acceleration = sample.get("linear_path_acceleration") is True
         self.stroke = VerticalStroke.parse(sample.get("vertical_stroke"))
         self.wide_allowed = bool(
             self.hardware and self.writable and sample.get("wide_motion") and not self.stroke
@@ -173,7 +174,9 @@ class Controller(Motions, Configuration):
                 position_source="QActual" if self.hardware else "simulation",
                 trajectory_timing="firmware" if self.hardware else "ros2_control",
                 capabilities=capabilities,
-                linear_path_limits=line_path.limits(self._line_max_speed)
+                linear_path_limits=line_path.limits(
+                    self._line_max_speed, acceleration=self._line_acceleration
+                )
                 if self._lines_supported
                 else None,
                 calibration_available=self.writable,

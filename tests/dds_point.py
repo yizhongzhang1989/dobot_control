@@ -115,7 +115,10 @@ def test_dashboard_hand_guidance_discards_draft_and_tracks_release(wide_dashboar
 
 @pytest.mark.parametrize("wide_dashboard", [True], indirect=True)
 @pytest.mark.parametrize("case", ["finish", "lost_pulse", "stop_staged"])
-def test_linear_path_one_claim_measured_turns_and_no_replay(wide_dashboard, case):
+@pytest.mark.parametrize("explicit_acceleration", [False, True], ids=["legacy", "acceleration"])
+def test_linear_path_one_claim_measured_turns_and_no_replay(
+    wide_dashboard, case, explicit_acceleration
+):
     device, robot, _ = wide_dashboard
     robot.enable()
     try:
@@ -124,13 +127,25 @@ def test_linear_path_one_claim_measured_turns_and_no_replay(wide_dashboard, case
         goal[2] -= 0.01
         assert robot.info()["linear_path_limits"]["max_speed_l"] == 100
         rates = [100, 1, 30, 100]
+        accelerations = [100, 35, 1, 100] if explicit_acceleration else [3, 5, 3, 5]
+        assert robot.info()["linear_path_limits"]["acc_l_selectable"] is True
+        for bad in (0, 101, None, True, 50.0):
+            with pytest.raises((RuntimeError, ValueError)):
+                robot.preview_lines(
+                    [
+                        dict(positions=goal, speed=10, acceleration=bad),
+                        dict(positions=start, speed=10, acceleration=30),
+                    ]
+                )
+        assert not any(c.startswith("MovL(") for _, c in device.log)
         plan = robot.preview_lines(
             [
-                dict(positions=q, speed=s)
-                for q, s in zip([goal, start, goal, start], rates, strict=True)
+                dict(positions=q, speed=s, **({"acceleration": a} if explicit_acceleration else {}))
+                for q, s, a in zip([goal, start, goal, start], rates, accelerations, strict=True)
             ]
         )
         assert [r["speed_l"] for r in plan["planned_ratios"]] == rates
+        assert [r["acc_l"] for r in plan["planned_ratios"]] == accelerations
         receipt = robot.submit_lines(plan)
         assert receipt["status"] == "accepted", receipt
         mid = receipt["motion_id"]
@@ -168,12 +183,14 @@ def test_linear_path_one_claim_measured_turns_and_no_replay(wide_dashboard, case
         assert report["status"] == "succeeded", report
         assert len(seen) == 4
         commands = [c for _, c in device.log if c.startswith("MovL(")]
-        for row, speed, command in zip(seen, rates, commands, strict=True):
+        for row, speed, acc, command in zip(seen, rates, accelerations, commands, strict=True):
+            assert f"AccL={acc}," in command
             assert f"SpeedL={speed}," in command
             measured = row["measured_speeds"]
             assert measured["source"] == "30004" and measured["samples"] > 0
             assert measured["override_seen"] is True
             assert measured["speed_l"] == speed
+            assert measured["acc_l"] == acc
         assert all(
             m.near(row["positions"], q)
             for row, q in zip(seen, [goal, start, goal, start], strict=True)

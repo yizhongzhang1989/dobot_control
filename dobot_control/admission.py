@@ -53,6 +53,9 @@ MOVES = frozenset((MOVE, *WIDE))
 ACC_STRIDE = 1000
 # Older managers reject this distinct tag instead of interpreting AccL as AccJ.
 LINEAR_ACC_TAG = 100
+# Explicit path rates use a separate namespace; legacy drivers reject it.
+PATH_ACC_BASE = 1_000_000
+
 # A jog ticket binds one native direction; updates only renew that same jog.
 JOG = {
     720 + i: axis + sign
@@ -62,6 +65,17 @@ JOG = {
 }
 UPDATE, RELEASE = 710, 711
 TICKET_LIFE = 1.5
+
+
+def path_rates(operation, acc_l):
+    if type(acc_l) is not int or not 1 <= acc_l <= point.MAX_ACC_L:
+        raise ValueError("Path AccL must be 1..100%")
+    if operation in PATH_START:
+        kind, speed = 0, PATH_START[operation][1]
+    else:
+        speed, last = PATH_NEXT[operation]
+        kind = 2 if last else 1
+    return PATH_ACC_BASE + kind * 10000 + (acc_l - 1) * 100 + speed - 1
 
 
 def parameter_schema():
@@ -177,6 +191,11 @@ def verify(changes, key, expected_epoch):
     if encoded in PATH_START or encoded in PATH_NEXT:
         acc_j, op = 0, encoded
     acc_l = None
+    if PATH_ACC_BASE <= encoded < PATH_ACC_BASE + 30000:
+        kind, pair = divmod(int(encoded) - PATH_ACC_BASE, 10000)
+        acceleration, speed = divmod(pair, 100)
+        acc_j, acc_l = 0, acceleration + 1
+        op = _PATH_START_CODES[speed + 1] if kind == 0 else _PATH_NEXT_CODES[speed + 1, kind == 2]
     if op in SINGLE_LINEAR and acc_j > LINEAR_ACC_TAG:
         acc_l = int(acc_j - LINEAR_ACC_TAG)
         acc_j = 0
@@ -264,13 +283,17 @@ def _authorize(
     epoch = state["firmware_epoch"]
     if acc_l is not None:
         if (
-            operation not in SINGLE_LINEAR
+            (operation not in SINGLE_LINEAR and operation not in PATH_START)
             or acc_j is not None
             or type(acc_l) is not int
             or not 1 <= acc_l <= point.MAX_ACC_L
         ):
-            raise ValueError("Invalid single MovL AccL")
-        operation += ACC_STRIDE * (LINEAR_ACC_TAG + acc_l)
+            raise ValueError("Invalid MovL AccL")
+        operation = (
+            path_rates(operation, acc_l)
+            if operation in PATH_START
+            else operation + ACC_STRIDE * (LINEAR_ACC_TAG + acc_l)
+        )
     if acc_j is not None:
         operation += ACC_STRIDE * wide.acceleration(acc_j, None)
     identifier, changes = _signed_parameters(
@@ -387,8 +410,8 @@ def authorize_target(
         operation = _MOVE_CODES.get((wide_axis, speed_j, straight))
         if operation is None:
             raise ValueError("Unknown M1 Pro axis or speed")
-    if acc_l is not None and (not straight or start_path):
-        raise ValueError("AccL requires a single linear endpoint")
+    if acc_l is not None and not straight:
+        raise ValueError("AccL requires a linear endpoint")
     if straight and acc_j is not None:
         raise ValueError("AccJ requires a joint endpoint")
     if start_path:
@@ -406,13 +429,15 @@ def authorize_target(
     )
 
 
-def authorize_next_line(transport, epoch, target, speed, last, cancel_epoch):
+def authorize_next_line(transport, epoch, target, speed, last, cancel_epoch, *, acc_l=None):
     if type(speed) is not int or not 1 <= speed <= 100 or type(last) is not bool:
         raise ValueError("Invalid line continuation")
     _, changes = _signed_parameters(
         load_key(),
         epoch,
-        _PATH_NEXT_CODES[speed, last],
+        path_rates(_PATH_NEXT_CODES[speed, last], acc_l)
+        if acc_l is not None
+        else _PATH_NEXT_CODES[speed, last],
         m.checked(target),
         cancel_epoch=cancel_epoch,
     )

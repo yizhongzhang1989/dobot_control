@@ -359,7 +359,7 @@ class Backend:
             changes, key, self._epoch
         )
         if op in admission.PATH_NEXT:
-            self._stage_next_line(op, target, expires, generation)
+            self._stage_next_line(op, target, expires, generation, acc_l=acc_l)
             return
         if op in (admission.UPDATE, admission.RELEASE):
             if (
@@ -583,7 +583,7 @@ class Backend:
             raise RuntimeError("No advancing source measurement at dispatch")
         return s
 
-    def _stage_next_line(self, op, target, expires, generation):
+    def _stage_next_line(self, op, target, expires, generation, *, acc_l=None):
         task = self._task
         if (
             not self.point_allowed
@@ -609,7 +609,7 @@ class Backend:
         ):
             raise RuntimeError("Stale or changed line source")
         speed, last = admission.PATH_NEXT[op]
-        move = leg(task["positions"], target, speed, self.workspace)
+        move = leg(task["positions"], target, speed, self.workspace, acc_l=acc_l)
         self._epoch = secrets.randbits(48) + 1
         self._next_line = PreparedLine(self.device.host, move, expires, last)
 
@@ -1114,6 +1114,7 @@ class Backend:
             point_motion=self.point_allowed,
             linear_path=self.point_allowed,
             linear_path_full_speed=self.point_allowed,
+            linear_path_acceleration=self.point_allowed,
             linear_acceleration=self.point_allowed,
             native_jog=self.jog_allowed,
             workspace_spec=self.workspace_spec,

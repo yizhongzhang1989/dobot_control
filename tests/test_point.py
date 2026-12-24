@@ -48,6 +48,50 @@ def test_full_path_tickets_bind_all_rates_and_do_not_collide(paired_env):
             line_path.leg(start, goal, bad, wide.MODEL_WORKSPACE)
 
 
+def test_path_acceleration_tickets_bind_independent_pairs(paired_env):
+    from dobot_control import admission, line_path
+
+    key = admission.load_key()
+    q = m.si([-25, 70, 150, 5])
+    goal = q.copy()
+    goal[2] -= 0.01
+    encoded = set()
+    for speed in range(1, 101):
+        for acc in range(1, 101):
+            for op in (
+                admission._PATH_START_CODES[speed],
+                admission._PATH_NEXT_CODES[speed, False],
+                admission._PATH_NEXT_CODES[speed, True],
+            ):
+                code = admission.path_rates(op, acc)
+                assert code not in encoded
+                encoded.add(code)
+                _, changes = admission._signed_parameters(key, 42, code, goal)
+                decoded, _, _, target, _, acc_j, acc_l = admission.verify(changes, key, 42)
+                assert (decoded, target, acc_j, acc_l) == (op, goal, None, acc)
+    assert len(encoded) == 30000 and min(encoded) >= admission.PATH_ACC_BASE
+    for acc in (1, 35, 100):
+        move = line_path.leg(q, goal, 70, wide.MODEL_WORKSPACE, acc_l=acc)
+        assert f"SpeedL=70,AccL={acc}," in move.command()
+    for bad in (0, 101, True, 50.0):
+        with pytest.raises(ValueError):
+            admission.path_rates(admission._PATH_START_CODES[50], bad)
+        with pytest.raises(ValueError):
+            line_path.leg(q, goal, 70, wide.MODEL_WORKSPACE, acc_l=bad)
+    for code in (
+        admission.PATH_ACC_BASE - 1,
+        admission.PATH_ACC_BASE + 30000,
+        admission.PATH_ACC_BASE + 0.5,
+    ):
+        _, changes = admission._signed_parameters(key, 42, code, goal)
+        with pytest.raises(RuntimeError, match="authorization"):
+            admission.verify(changes, key, 42)
+    _, changes = admission._signed_parameters(key, 42, admission.PATH_ACC_BASE, goal)
+    changes[admission.TICKET][0] += 100  # AccL tampering keeps the same speed and endpoint.
+    with pytest.raises(RuntimeError, match="authorization"):
+        admission.verify(changes, key, 42)
+
+
 def test_official_visuals_preserve_controller_kinematics():
     xml = ET.fromstring(robot_description())
     meshes = xml.findall("link/visual/geometry/mesh")

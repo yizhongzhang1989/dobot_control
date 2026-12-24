@@ -408,8 +408,10 @@ class Motions(JogControl, LinePath):
                 speed_j=task.get("speed_j"),
                 acc_j=task.get("acc_j") if jtc else None,
                 acc_l=task.get("acc_j")
-                if self.linear_acceleration
-                and task["kind"] == "point"
+                if (
+                    (self.linear_acceleration and task["kind"] == "point")
+                    or (self._line_acceleration and task["kind"] == "line_path")
+                )
                 and task.get("interpolation") == "MovL"
                 else None,
                 cancel_epoch=cancel_epoch,
