@@ -81,6 +81,9 @@ const ui = {
   get authorized() {
     return this.writable && !this.stopping && !this.disabling;
   },
+  get motionReady() {
+    return this.state?.command_ready === true || this.state?.attach_pending === true;
+  },
   get stoppable() {
     return this.has('stop') && this.info?.dashboard_writable === true;
   },
@@ -322,7 +325,7 @@ $('clear-fault').onclick = () => ui.run(async () => {
       state.command_generation === result.command_generation && !state.errors?.length &&
       !state.controller_alarm && !state.recovery_required && !state.stop_unconfirmed &&
       !state.command_ready && !state.motion && !state.streaming);
-    report(ui.state.enabled ? '故障已清除 · 驱动仍使能，继续操作请重新使能' :
+    report(ui.state.enabled ? '故障已清除 · 驱动仍使能，请重新核对目标' :
       '故障已清除 · 驱动已失能，可重新使能', 'success');
   } finally {
     ui.clearing = false;
@@ -478,7 +481,7 @@ function refresh() {
   $('clear-fault').hidden = !clearVisible;
   $('clear-fault').disabled = ui.busy || !canClear(s);
   $('clear-fault').textContent = ui.clearing ? '清除中…' : '清除故障';
-  $('enable').hidden = clearVisible || !!guiding || !!(s?.enabled && s?.robot_mode === 9) || !!s?.command_ready || !!s?.motion || !!s?.streaming;
+  $('enable').hidden = clearVisible || !!guiding || !!(s?.enabled && s?.robot_mode === 9) || ui.motionReady || !!s?.motion || !!s?.streaming;
   $('enable').querySelector('span').textContent = s?.enabled
     ? '重新使能'
     : hardware
@@ -516,7 +519,8 @@ function refresh() {
     : !writable ? '只读'
     : s.motion || s.streaming ? '运动中'
     : settling ? '已停止 · 等待驱动稳定'
-    : stopped && !outside && !s.outside_workcell ? '已停止 · 请重新使能'
+    : stopped && s.attach_pending ? '已停止 · 可发送新指令'
+    : stopped && !outside && !s.outside_workcell ? '已停止 · 等待控制器就绪'
     : s.command_ready ? '可发送运动指令' : '运动未就绪';
   $('engine').textContent = ui.info?.control_framework || '—';
   $('engine').title = ui.info?.namespace || '';

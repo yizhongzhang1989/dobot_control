@@ -218,7 +218,7 @@ export function setupPoint(ui, cart, preview) {
   }
   async function execute(kind) {
     const plan = review;
-    if (!plan || plan.kind !== kind || !matches(plan) || !ui.authorized || !ui.state.command_ready)
+    if (!plan || plan.kind !== kind || !matches(plan) || !ui.authorized || !ui.motionReady)
       throw Error('需要重新预检当前目标');
     invalidate();
     await ui.motion(kind === 'point' ? 'movej' : 'movel', { point_id: plan.plan_id });
@@ -298,7 +298,7 @@ export function setupPoint(ui, cart, preview) {
     check.hidden = false;
     check.textContent = '核对目标';
     check.disabled = ui.busy || !canReview(s);
-    run.disabled = !!(check.disabled || !ui.authorized || !s.command_ready || s.feedback_frozen ||
+    run.disabled = !!(check.disabled || !ui.authorized || !ui.motionReady || s.feedback_frozen ||
       s.feedback_age >= 0.12 || review?.kind !== panel);
     if (s.motion?.kind === 'point')
       summary.textContent = '执行中 · ' + s.motion.interpolation;

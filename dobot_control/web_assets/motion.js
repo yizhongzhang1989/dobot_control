@@ -113,7 +113,7 @@ export function setupMotion(ui) {
     }
     handles.show(ui.viewer, goal);
   }
-  const canMove = () => ui.authorized && ui.state?.command_ready && !ui.busy && !ui.state?.streaming;
+  const canMove = () => ui.authorized && ui.motionReady && !ui.busy && !ui.state?.streaming;
   const available = (cap) => canMove() && ui.has(cap);
   const jog = setupJog(ui, canMove, update);
   // Keep stationary joints at the verified setpoint, not the latest encoder
@@ -128,7 +128,7 @@ export function setupMotion(ui) {
       hi = limits.upper;
     if (physical()) {
       // Before first enable use a provisional range around the measured pose.
-      if (!Number.isFinite(step) || step <= 0 || (ui.state.command_ready && !Number.isFinite(anchor)))
+      if (!Number.isFinite(step) || step <= 0 || (ui.motionReady && !Number.isFinite(anchor)))
         return [NaN, NaN];
       const actual = held()[i],
         origin = Number.isFinite(anchor) ? anchor : actual;
@@ -277,7 +277,7 @@ export function setupMotion(ui) {
     });
   }
   function availableNow(cap) {
-    return ui.authorized && ui.state?.command_ready && !ui.state?.streaming && ui.has(cap);
+    return ui.authorized && ui.motionReady && !ui.state?.streaming && ui.has(cap);
   }
   const stepValue = (i) => Number($('step').value) * factors[i];
   async function executeJoints(q, duration) {
@@ -439,7 +439,9 @@ export function setupMotion(ui) {
       wide.reset();
       draft = cartDraft = false;
       points.length = 0;
-      buildRows();
+      // Attachment changes armed state during the first held jog. Keep the
+      // button node and pointer capture; the jog protocol checks each input.
+      if (!rows.length || instance !== s.instance_id) buildRows();
       syncJoints();
       if (point.enabled() && s.positions?.length === 4) point.sync();
       syncPose();

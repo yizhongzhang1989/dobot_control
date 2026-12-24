@@ -261,6 +261,25 @@ def test_missing_alarm_groups_cannot_pass_commissioning(device, raw):
     assert "GetErrorID" in report["dashboard_errors"]
 
 
+def test_verified_stop_allows_attachment_without_power_cycle_or_read_side_effects(device):
+    with closing(backend()) as c:
+        enable(c)
+        c.stop()
+        wire = list(device.log)
+        wait(lambda: c.read()["attachable"])
+        state = c.read()
+        assert state["enabled"] and not state["command_ready"]
+        assert not c.armed and not c.device.interrupted and not state["stop_unconfirmed"]
+        assert device.log == wire
+        authorize(c, admission.ATTACH, state["positions"])
+        c.enable(True)
+        assert c.read()["command_ready"]
+        assert not any(
+            cmd.startswith(("EnableRobot(", "DisableRobot(", "Continue(", "MovL(", "JointMovJ("))
+            for _, cmd in device.log[len(wire) :]
+        )
+
+
 def test_attaching_to_powered_drive_never_powers_it_back_on(device):
     device.mode = 5
     with closing(backend()) as c:
@@ -274,6 +293,35 @@ def test_attaching_to_powered_drive_never_powers_it_back_on(device):
         with pytest.raises(RuntimeError):
             c.enable(True)
         assert not c.armed and not c.device.interrupted and not device.log
+
+
+@pytest.mark.parametrize("change", ["disable", "drag", "move", "position"])
+def test_attachment_rechecks_device_after_dashboard_queries(device, monkeypatch, change):
+    device.mode = 5
+    with closing(backend()) as c:
+        wait(lambda: c.read()["attachable"])
+        start = c.read()["positions"]
+        authorize(c, admission.ATTACH, start)
+        query = protocol.read_dashboard
+
+        def changed(*args, **kwargs):
+            result = query(*args, **kwargs)
+            if change == "position":
+                device.q[0] += 0.01
+                wait(lambda: not m.near(c.device.read()["positions"], start))
+            else:
+                device.mode = {"disable": 4, "drag": 6, "move": 7}[change]
+                wait(lambda: c.device.read()["robot_mode"] == device.mode)
+            return result
+
+        monkeypatch.setattr(protocol, "read_dashboard", changed)
+        with pytest.raises(RuntimeError, match="changed before sending"):
+            c.enable(True)
+        assert not c.armed
+        assert all(
+            cmd in ("RobotMode()", "GetAngle()", "GetPose()", "GetErrorID()")
+            for _, cmd in device.log
+        )
 
 
 def test_dashboard_denied_or_bad_start(device):

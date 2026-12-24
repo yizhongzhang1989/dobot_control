@@ -316,7 +316,7 @@ class M1RosClient(RosRobotClient):
             or "wide_joint" not in info.get("capabilities", [])
             or s.get("instance_id") != info["instance_id"]
             or s.get("backend") != "hardware"
-            or not s.get("command_ready")
+            or not (s.get("command_ready") or s.get("attach_pending"))
             or not s.get("wide_joint")
             or not (
                 s.get("wide_anchor") or (s.get("attach_pending") and s["wide_joint"].get("anchor"))

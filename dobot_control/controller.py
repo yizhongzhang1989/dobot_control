@@ -325,7 +325,6 @@ class Controller(Motions, Configuration):
                 and not self.armed
                 and not self.jog_session
                 and not self.closed.is_set()
-                and not self._stop_latched
                 and not self.stop_unconfirmed
                 and not s.get("stop_unconfirmed")
                 and not s.get("recovery_required")
@@ -364,7 +363,9 @@ class Controller(Motions, Configuration):
                 timestamp=time.time(),
                 control_framework="ros2_control",
                 read_only=not self.writable,
-                command_ready=ready or attach,
+                # Preserve the released-stop receipt. attach_pending describes
+                # eligibility for a NEW command; reads never clear the latch.
+                command_ready=ready or (attach and not self._stop_latched),
                 attach_pending=attach,
                 stop_latched=self._stop_latched,
                 command_generation=self._generation,
@@ -430,7 +431,7 @@ class Controller(Motions, Configuration):
     def _ready(self):
         self._require()
         s = self.state()
-        if not s["command_ready"]:
+        if not (s["command_ready"] or s.get("attach_pending")):
             raise RuntimeError("Motion gate closed: verify feedback, stop and enable")
         return s
 

@@ -198,10 +198,126 @@ def test_linear_path_one_claim_measured_turns_and_no_replay(
         assert robot.submit_lines(plan)["status"] == "rejected"
         assert sum(c.startswith("MovL(") for _, c in device.log) == 4
         assert sum(c == "Sync()" for _, c in device.log) == 2
+        # The verification client releases a powered drive after a complete path.
+        # A second client can issue a fresh reviewed point without enabling again.
+        target = start.copy()
+        target[2] += 0.01
+        stale = robot.preview_point(pose=m.fk(target), speed_j=10)
+        stopped = robot.stop()
+        assert stopped["enabled"] and not stopped["command_ready"]
+        wait(lambda: robot.query_state()["attach_pending"])
+        wire = list(device.log)
+        with robot.scoped() as operator:
+            assert operator.submit_point(stale)["status"] == "rejected"
+            fresh = operator.preview_point(pose=m.fk(target), speed_j=10)
+            receipt = operator.submit_point(fresh)
+            assert receipt["status"] == "accepted", receipt
+            arrivals(device, operator, receipt["motion"], fresh)
+        assert not any(
+            c.startswith(("EnableRobot(", "DisableRobot(", "Continue("))
+            for _, c in device.log[len(wire) :]
+        )
     finally:
         device.mode = 5
         robot.stop()
         robot.disable()
+
+
+@browser_only
+@pytest.mark.parametrize("wide_dashboard", ["jog"], indirect=True)
+@pytest.mark.parametrize("kind", ["point", "tcp", "wide", "jog", "jog_tap"])
+def test_dashboard_new_command_after_another_client_stops(wide_dashboard, kind):
+    from playwright.sync_api import expect, sync_playwright
+
+    device, robot, web = wide_dashboard
+    robot.enable()
+    robot.stop()
+    wait(lambda: robot.query_state()["attach_pending"])
+    wire = list(device.log)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-webgl"])
+        page = browser.new_page()
+        page.set_default_timeout(6000)
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        try:
+            page.goto(web.url)
+            expect(page.locator("#command-state")).to_have_text("已停止 · 可发送新指令")
+            expect(page.locator("#enable")).to_be_hidden()
+            state = robot.query_state()
+            assert not state["ros2_control"]["armed"] and not state["command_ready"]
+            assert not any(
+                cmd.startswith(("EnableRobot(", "MovL(", "JointMovJ(", "MoveJog("))
+                for _, cmd in device.log[len(wire) :]
+            )
+            if kind in ("jog", "jog_tap"):
+                page.locator("#joint-fine").click()
+                page.locator("#jog-mode").select_option("hold")
+                if kind == "jog_tap":
+                    # Releasing during attachment cannot become a delayed jog.
+                    page.locator("#plus").click()
+                    page.wait_for_timeout(500)
+                    assert not robot.query_state()["streaming"]
+                    assert not any(c.startswith("MoveJog(") for _, c in device.log[len(wire) :])
+                    assert not errors
+                    return
+                page.locator("#plus").hover()
+                page.mouse.down()
+                try:
+                    wait(lambda: device.mode == 11)
+                except AssertionError:
+                    pytest.fail(
+                        str(
+                            (
+                                page.locator("#result").inner_text(),
+                                robot.query_state().get("events"),
+                                device.log[len(wire) :],
+                            )
+                        )
+                    )
+                page.wait_for_timeout(150)
+                page.mouse.up()
+                wait(lambda: not robot.query_state()["streaming"] and device.mode == 5)
+                assert any(c == "MoveJog(J3+)" for _, c in device.log[len(wire) :])
+            elif kind == "wide":
+                page.locator("#joint-wide").click()
+                page.locator("#wide-target").fill("110")
+                with page.expect_response("**/api/wide-joint") as reply:
+                    page.locator("#wide-execute").click()
+                assert reply.value.ok, reply.value.text()
+                task = reply.value.json()
+                wait(lambda: device.mode == 7)
+                device.q = task["positions"].copy()
+                device.mode = 5
+                assert robot.wait_result(task, timeout=2)["status"] == "succeeded"
+            else:
+                if kind == "point":
+                    page.locator("#joint-point").click()
+                    page.locator("#point-j3").fill("110")
+                    check, execute, operation = "#point-preview", "#point-execute", "movej"
+                else:
+                    page.locator('[data-motion="tcp"]').click()
+                    page.locator("#copy-pose").click()
+                    page.get_by_role("button", name="Z +", exact=True).click()
+                    check, execute, operation = "#cart-preview", "#execute-cart", "movel"
+                with page.expect_response("**/api/point-preview") as reply:
+                    page.locator(check).click()
+                assert reply.value.ok, reply.value.text()
+                preview = reply.value.json()
+                with page.expect_response("**/api/" + operation) as reply:
+                    page.locator(execute).click()
+                assert reply.value.ok, reply.value.text()
+                arrivals(device, robot, reply.value.json(), preview)
+            assert not errors
+            assert not any(
+                c.startswith(("EnableRobot(", "DisableRobot(", "Continue("))
+                for _, c in device.log[len(wire) :]
+            )
+        finally:
+            browser.close()
+            device.mode = 5
+            robot.stop()
+            robot.disable()
 
 
 @pytest.mark.parametrize("wide_dashboard", [True], indirect=True)

@@ -232,7 +232,7 @@ export function setupWide(ui, preview) {
       ready() &&
       ui.authorized &&
       s.enabled &&
-      s.command_ready &&
+      ui.motionReady &&
       !moving() &&
       Number.isInteger(s.frames?.revision) &&
       Number.isInteger(s.feedback_generation) &&

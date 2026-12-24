@@ -958,7 +958,10 @@ class Backend:
             self.writable
             and not self.sim
             and not self.stroke
-            and self._external_power(s)
+            # A powered drive can be released by any client, including this
+            # controller's verified stop. Attachment does not power it on.
+            and s.get("enabled")
+            and not self.armed
             and not self.fault
             and not self.unconfirmed
             and not self.device.interrupted
@@ -1212,7 +1215,11 @@ class Backend:
         if not attaching and self._external_power(before):
             raise RuntimeError("Already powered drive requires a measured attachment")
         self._verified_hold = self._stop_candidate = None
-        before = self.device.preflight()
+        # ATTACH already requires 120 ms of distinct stationary measurements.
+        # Reuse that proof instead of blocking publication for another quiet
+        # window. Recheck it below and retain dashboard/source/dispatch guards.
+        if not attaching:
+            before = self.device.preflight()
         if self.stroke:
             self.stroke.check(before)
             if self.anchor is not None or not m.near(before["positions"], self.stroke.origin):
