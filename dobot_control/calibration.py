@@ -44,7 +44,12 @@ def _stationary_feedback(state):
             (state.get(k) or {}).get("active")
             for k in ("operation", "action", "freedrive", "physical_teach")
         )
-        or any((state.get("ros2_control") or {}).get(k) for k in ("claimed", "armed", "stopping"))
+        # Driver readiness is shared state, not evidence that the robot is moving.
+        or (state.get("ros2_control") or {}).get("stopping")
+        or (
+            (state.get("ros2_control") or {}).get("armed")
+            and state.get("command_ready") is not True
+        )
     ):
         raise RuntimeError("仅可采集已停稳、无故障且反馈新鲜的机器人")
     speed_limits = (
@@ -114,6 +119,9 @@ class CalibrationSession:
             state.get("instance_id"),
             state.get("enabled"),
             (state.get("frames") or {}).get("revision"),
+            state.get("command_generation"),
+            (state.get("ros2_control") or {}).get("armed"),
+            (state.get("ros2_control") or {}).get("claimed"),
         )
         now = time.monotonic()
         if self._window:

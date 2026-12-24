@@ -284,3 +284,39 @@ def test_hardware_window_counts_distinct_frames_and_rejects_movement(monkeypatch
         session.require_stationary(dict(state, feedback_age=0.12))
     with pytest.raises(RuntimeError):
         session.require_stationary(dict(state, ros2_control={"armed": True}))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        dict(motion={"id": "moving"}),
+        dict(drag=True),
+        dict(command_ready=False),
+        dict(errors=["alarm"]),
+        dict(ros2_control=dict(armed=True, claimed=True, stopping=True)),
+    ],
+)
+def test_ready_shared_driver_can_be_measured_but_motion_and_faults_cannot(monkeypatch, fault):
+    now = [0.0]
+    monkeypatch.setattr("dobot_control.calibration.time.monotonic", lambda: now[0])
+    session = CalibrationSession()
+    state = measured(FrameModel(), pose_for_pin(0.3))
+    state.update(
+        backend="hardware",
+        mode="idle",
+        device_mode="idle",
+        enabled=True,
+        command_ready=True,
+        command_generation=7,
+        ros2_control=dict(armed=True, claimed=True, stopping=False),
+    )
+    for i in range(4):
+        now[0] = i * 0.05
+        state["timestamp_ms"] = 1000 + i * 50
+        session.observe(state)
+    session.require_stationary(state)
+    with pytest.raises(RuntimeError):
+        session.require_stationary(dict(state, **fault))
+    # Another command starts a new measured window even if the pose is unchanged.
+    with pytest.raises(RuntimeError, match="120 ms"):
+        session.require_stationary(dict(state, command_generation=8))
