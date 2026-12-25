@@ -128,7 +128,11 @@ class CurveDevice(Device):
                     if arc
                     else [x + fraction * (y - x) for x, y in zip(a[:3], end[:3])]
                 )
-                q = m.ik(m.pose(*xyz, end[3]), previous)
+                # MovL interpolates orientation together with translation.
+                # Jumping to the final yaw would violate the driver's checked
+                # straight path for single moves containing rotation.
+                yaw = a[3] + fraction * (end[3] - a[3])
+                q = m.ik(m.pose(*xyz, yaw), previous)
                 with self.mutex:
                     if epoch != self.cancel_generation:
                         break

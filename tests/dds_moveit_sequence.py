@@ -156,6 +156,77 @@ def request(start, rows):
     ).message()
 
 
+@pytest.mark.parametrize("finish", ["complete", "cancel", "heartbeat"])
+def test_standard_single_tcp_uses_one_native_command_and_releases(
+    tmp_path, monkeypatch, paired_env, finish
+):
+    monkeypatch.setattr(dds_support, "Device", CurveDevice)
+    with dds_support.firmware() as device, ExitStack() as lifetime:
+        try:
+            start, _ = path()
+            device.q = start
+            device.duration = 0.3 if finish == "complete" else 2.0
+            with dds_support.manager(
+                tmp_path, "hardware", True, app=True, wide=True, point=True
+            ) as robot:
+                robot.enable()
+                client = sequence_client(lifetime, robot)
+                assert client.ready(3)
+                for number in range(2 if finish == "complete" else 1):
+                    # Reacquisition needs distinct stationary feedback after
+                    # release, just like the dashboard's motion-ready gate.
+                    wait(
+                        lambda: robot.query_state().get("attach_pending")
+                        or robot.query_state()["ros2_control"]["armed"]
+                    )
+                    state = robot.query_state()
+                    q = state["positions"]
+                    goal = list(q)
+                    goal[2] += 0.005 if number == 0 else -0.005
+                    goal[3] += 0.03 if number == 0 else -0.03
+                    message = request(q, [dict(positions=goal, speed=100, acceleration=100, cp=0)])
+                    before = len(device.started)
+                    preview = client.preview(message)
+                    assert preview.error_code.val == MoveItErrorCodes.SUCCESS
+                    assert len(message.items) == 1 and len(device.started) == before
+                    receipt = client.execute(message)
+                    if finish != "complete":
+                        wait(lambda: len(device.started) > before, 5)
+                        if finish == "cancel":
+                            receipt.cancel()
+                        else:
+                            time.sleep(1.0)
+                    result = receipt.wait(8)
+                    assert len(device.started) == before + 1, receipt.failure_reason(result)
+                    evidence = robot.motion(receipt.id)
+                    assert evidence["stop_confirmed"]
+                    if finish == "complete":
+                        assert result.status == GoalStatus.STATUS_SUCCEEDED
+                        assert result.result.response.error_code.val == MoveItErrorCodes.SUCCESS
+                        assert len(evidence["completed"]) == 1
+                        record = evidence["completed"][0]
+                        assert record["endpoint_observed"] and record["source"] == "30004"
+                        assert m.near(record["positions"], goal)
+                        sent = [c for _, c in device.log if c.startswith("MovL(")]
+                        assert "SpeedL=100,AccL=100" in sent[-1]
+                    else:
+                        expected = (
+                            GoalStatus.STATUS_CANCELED
+                            if finish == "cancel"
+                            else GoalStatus.STATUS_ABORTED
+                        )
+                        assert result.status == expected
+                        if finish == "heartbeat":
+                            assert "heartbeat" in receipt.failure_reason(result).lower()
+                    state = robot.query_state()
+                    assert not state["motion"] and not state["stop_unconfirmed"]
+                    assert not any(
+                        state["ros2_control"][k] for k in ("armed", "claimed", "stopping")
+                    )
+        finally:
+            device.close()
+
+
 @pytest.mark.parametrize("finish", ["complete", "reattach", "cancel", "heartbeat", "external-stop"])
 def test_standard_sequence_executes_native_rates_and_confirms_hold(
     tmp_path, monkeypatch, paired_env, finish

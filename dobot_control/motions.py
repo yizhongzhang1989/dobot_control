@@ -723,6 +723,8 @@ class Motions(JogControl, LinePath, CurvePath):
                     self.active["completed"] = [
                         dict(
                             positions=list(data["positions"]),
+                            timestamp_ms=data["timestamp_ms"],
+                            joint_velocities=list(data["velocities"]),
                             speed_j=self.active["speed_j"],
                             acc_j=self.active["acc_j"],
                         )

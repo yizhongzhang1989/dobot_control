@@ -50,7 +50,7 @@ export function setupMotion(ui) {
   const preview = (joints, target) => ui.viewer?.preview(joints, target);
   const wide = setupWide(ui, preview);
   const rehearsal = setupRehearsal(ui);
-  const point = setupPoint(ui, cart, preview);
+  const point = setupPoint(ui, cart, preview, via);
   const fineAcc = jointAcceleration(ui, $('fine-options'), 'fine-acc', '精调加速度');
   let wideMode = false, pointMode = false, instance;
   const physical = () => ui.info?.backend === 'hardware';
@@ -98,12 +98,12 @@ export function setupMotion(ui) {
       showHandles();
     },
     done => {
-      if (done && point.enabled()) ui.run(() => point.check('tcp'));
+      if (done && point.tcpEnabled()) ui.run(() => point.check('tcp'));
     },
   );
   function showHandles() {
     const visible = tab === 'tcp' && ui.tab === 'control' && ui.state?.tcp_pose &&
-      (!physical() || point.enabled());
+      point.tcpEnabled();
     const values = cart.map(el => el.valueAsNumber);
     let goal = null;
     if (visible) {
@@ -198,8 +198,8 @@ export function setupMotion(ui) {
     refreshDraft();
     rows.forEach((row, i) => updateRange(row, ui.state.positions[i], i));
   }
-  function syncPose() {
-    if (point.enabled()) point.invalidate();
+  function syncPose(invalidate = true) {
+    if (invalidate && point.tcpEnabled()) point.invalidate();
     cartDraft = false;
     if (ui.state?.tcp_pose) fill(cart, xyzr(currentPose()));
     if (ui.state?.positions?.length) syncTcpRanges();
@@ -295,6 +295,7 @@ export function setupMotion(ui) {
     if (ui.state?.tcp_pose) fill(via, xyzr(currentPose()));
   };
   $('cart-mode').onchange = () => {
+    point.invalidate();
     $('arc').hidden = $('cart-mode').value !== 'movec';
     update();
   };
@@ -304,47 +305,24 @@ export function setupMotion(ui) {
   };
   $('cart-preview').onclick = () =>
     ui.run(async () => {
-      if (point.enabled()) return point.check('tcp');
-      if (!ui.has('cartesian_path_preview') || physical() || $('cart-mode').value !== 'movel') return;
-      const id = ui.state.instance_id,
-        rev = ui.state.frames.revision;
-      const target = pose(cart.map(number));
-      const endpoint = reference() ? relative(target, ref()) : target;
-      const result = await request('preview', { poses: [endpoint], speed: 0.005, angular_speed: 0.05 });
-      if (ui.state?.instance_id !== id || ui.state.frames.revision !== rev || result.frames.revision !== rev)
-        throw Error('控制器或坐标已更改，请重新预检');
-      const q = result.segments?.[0]?.end_positions;
-      if (!q || q.length !== 4) throw Error('预检未返回四轴目标');
-      preview(q, endpoint);
-      ui.report('直线路径可达 · 按预检速度估算 ' + fixed(result.duration, 2) + ' s，未检查碰撞', 'success');
+      if (!point.tcpEnabled()) throw Error('当前部署未提供标准 TCP 序列接口');
+      return point.check('tcp');
     });
   $('step').onchange = () => update();
   $('movej').onclick = () =>
     ui.run(() => executeJoints(jointDraft(), physical() ? null : number($('duration'))));
-  for (const field of cart)
+  for (const field of [...cart, ...via])
     field.oninput = () => {
-      if (point.enabled()) point.invalidate();
+      if (point.tcpEnabled()) point.invalidate();
       cartDraft = true;
       syncTcpRanges();
       refreshDraft();
     };
   $('execute-cart').onclick = () =>
     ui.run(async () => {
-      if (point.enabled()) {
-        await point.execute('tcp');
-        syncPose();
-        return;
-      }
-      const kind = $('cart-mode').value;
-      if (!availableNow(kind) || physical()) throw Error('当前不支持笛卡尔运动');
-      const data = {
-        pose: pose(cart.map(number)),
-        frame: $('cart-frame').value,
-        duration: number($('cart-duration')),
-      };
-      if (kind === 'movec') data.via = pose(via.map(number));
-      await ui.motion(kind, data);
-      syncPose();
+      if (!point.tcpEnabled()) throw Error('当前部署未提供标准 TCP 序列接口');
+      await point.execute('tcp');
+      syncPose(false);
     });
 
   function renderPoints() {
@@ -534,7 +512,7 @@ export function setupMotion(ui) {
       graph?.claimed ||
       s.errors?.length
     );
-    $('cart-availability').textContent = physical() && !point.enabled() ? '当前部署未开放 TCP 控制。' : '';
+    $('cart-availability').textContent = !point.tcpEnabled() ? '当前部署未提供标准 TCP 序列接口。' : '';
     $('jog-tcp').hidden = !jog.enabled();
     $('execute-path').disabled = !available('trajectory') || physical() || !points.length;
     $('path-availability').textContent = physical() ? '真机不支持时间轨迹。' : '';

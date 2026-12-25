@@ -56,6 +56,7 @@ def wide_dashboard(tmp_path, paired_env, request):
             start_new_session=True,
         )
         web = RobotClient(f"http://127.0.0.1:{port}", timeout=5)
+        web.test_process = proc
 
         def connected():
             try:

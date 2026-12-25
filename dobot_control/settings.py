@@ -37,6 +37,15 @@ def _field(label, unit, default, low, high, step, description):
 
 
 SIM_FIELDS = {
+    "motion.joint_acceleration_limits": _field(
+        "仿真关节加速度基准",
+        "rad/s², rad/s², m/s², rad/s²",
+        list(m.RATE),
+        0.0001,
+        10.0,
+        0.001,
+        "仅仿真序列规划使用；默认按一秒达到参考关节速度设置，不代表真机性能。",
+    ),
     "motion.joint_velocity_limits": _field(
         "关节速度上限",
         "rad/s, rad/s, m/s, rad/s",
@@ -179,6 +188,9 @@ class Settings:
             and isinstance(raw.get("values"), dict)
         ):
             raw["values"].pop("motion.stream_timeout", None)
+            raw["values"].setdefault(
+                "motion.joint_acceleration_limits", self.values["motion.joint_acceleration_limits"]
+            )
         if (
             not isinstance(raw, dict)
             or raw.get("schema_version") != 1

@@ -9,6 +9,8 @@ from importlib.resources import files
 from aiohttp import web
 from robot_application_toolkit.control_transport import finite_json
 
+from .tcp_gateway import TcpGateway
+
 
 ROUTES = {
     "enable": "enable",
@@ -73,6 +75,7 @@ def create_app(robot, *, allow_motion=False):
     app = web.Application(client_max_size=262144)
     resources = files("dobot_control")
     verified_instance = None
+    tcp = TcpGateway(robot, _feedback)
 
     def information(client):
         nonlocal verified_instance
@@ -80,6 +83,7 @@ def create_app(robot, *, allow_motion=False):
         info["state_stream"] = "/ws/state"
         info["joint_preview"] = "/api/joint-preview"
         info["flange_preview"] = "/api/flange-preview"
+        info["dashboard_tcp_transport"] = "moveit_sequence"
         if info.get("model") != "Dobot M1 Pro" or info.get("control_framework") != "ros2_control":
             raise RuntimeError("Expected M1 Pro ros2_control application")
         info["dashboard_writable"] = not info["read_only"] and (
@@ -102,6 +106,7 @@ def create_app(robot, *, allow_motion=False):
             if operation in ("stop", "disable") and verified_instance:
                 if payload:
                     raise ValueError("停止和失能不接受运动参数")
+                tcp.cancel_active()
                 return client.stop() if operation == "stop" else client.disable()
             if operation == "native_jog" and verified_instance and set(payload) == {"finish_drag"}:
                 return client._rpc("movej", {"jog": {"finish": payload["finish_drag"]}})
@@ -128,7 +133,11 @@ def create_app(robot, *, allow_motion=False):
                 if "wide_joint" not in info["capabilities"] or info["backend"] != "hardware":
                     raise PermissionError("This instance has no wide travel authorization")
                 return client._rpc("movej", {"wide": payload})
-            if operation in ("movej", "movel") and "point_id" in payload:
+            if operation in ("movel", "movec"):
+                if operation != "movel" or set(payload) != {"point_id"}:
+                    raise ValueError("TCP 运动统一使用标准序列预检及原预检编号执行")
+                return tcp.execute(payload["point_id"], info, client)
+            if operation == "movej" and "point_id" in payload:
                 if "point_motion" not in info["capabilities"] or set(payload) != {"point_id"}:
                     raise PermissionError("需要生效的路径预检")
                 return client._rpc(operation, payload)
@@ -252,6 +261,12 @@ def create_app(robot, *, allow_motion=False):
                 if not isinstance(payload, dict):
                     raise ValueError("需要目标和速度")
                 finite_json(payload)
+                if "pose" in payload:
+                    with robot.scoped() as client:
+                        client.server_instance = verified_instance or robot.server_instance
+                        info = await asyncio.to_thread(information, client)
+                        result = await asyncio.to_thread(tcp.preview, payload, info, client)
+                    return web.json_response(result, headers={"Cache-Control": "no-store"})
                 result = await asyncio.to_thread(
                     robot._rpc, "preview_cartesian_path", {"point_target": payload}
                 )
@@ -266,6 +281,30 @@ def create_app(robot, *, allow_motion=False):
             return web.json_response(data, headers={"Cache-Control": "no-store"})
         except (TypeError, ValueError, OverflowError, RuntimeError, OSError) as exc:
             return web.json_response({"detail": str(exc)}, status=409)
+
+    async def tcp_session(request):
+        check_origin(request)
+        try:
+            operation = request.match_info.get("operation")
+            if operation:
+                if request.content_type != "application/json":
+                    raise web.HTTPUnsupportedMediaType()
+                if await request.json() != {}:
+                    raise ValueError("动作查询、心跳和取消不接受新运动目标")
+            result = await asyncio.to_thread(
+                tcp.get,
+                request.match_info["plan_id"],
+                pulse=operation == "heartbeat",
+                cancel=operation == "cancel",
+            )
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
+        except (ValueError, RuntimeError, OSError) as exc:
+            return web.json_response({"detail": str(exc)}, status=409)
+
+    async def close_tcp(_):
+        await asyncio.to_thread(tcp.close)
+
+    app.on_cleanup.append(close_tcp)
 
     async def write(request):
         check_origin(request)
@@ -291,7 +330,9 @@ def create_app(robot, *, allow_motion=False):
 
     async def states(request):
         check_origin(request)
-        ws = web.WebSocketResponse(heartbeat=10)
+        # This loopback state channel does not need deflate. In-flight async
+        # compression can otherwise outlive cancellation on a closing socket.
+        ws = web.WebSocketResponse(heartbeat=10, compress=False)
         await ws.prepare(request)
 
         async def publish():
@@ -328,6 +369,8 @@ def create_app(robot, *, allow_motion=False):
     app.router.add_post("/api/joint-preview", inspect_preview)
     app.router.add_post("/api/point-preview", inspect_preview)
     app.router.add_post("/api/flange-preview", inspect_preview)
+    app.router.add_get("/api/tcp-sequences/{plan_id}", tcp_session)
+    app.router.add_post("/api/tcp-sequences/{plan_id}/{operation:heartbeat|cancel}", tcp_session)
     app.router.add_post("/api/{path:.*}", write)
     app.router.add_get("/ws/state", states)
     return app

@@ -37,7 +37,8 @@ def test_movl_limit_alarm_is_distinct_from_ik_failure_and_never_replayed(wide_da
             assert not any(port == 30003 for port, _ in device.log)
             with page.expect_response("**/api/movel") as reply:
                 page.locator("#execute-cart").click()
-            motion = reply.value.json()["id"]
+            admission = reply.value.json()
+            motion = admission["id"]
             wait(lambda: device.mode == 7)
             # The first independent alarm read can fail during a firmware stop.
             device.dashboard_override["GetErrorID()"] = "invalid"
@@ -45,13 +46,27 @@ def test_movl_limit_alarm_is_distinct_from_ik_failure_and_never_replayed(wide_da
             device.mode = 9
             wait(lambda: robot.motion(motion)["status"] == "aborted")
             device.dashboard_override["GetErrorID()"] = "[[18],[],[],[],[],[]]"
-            wait(lambda: robot.motion(motion).get("controller_alarm"))
+            wait(
+                lambda: (robot.query_state().get("controller_alarm") or {}).get("groups")
+                == [[18], [], [], [], [], []]
+            )
             page.wait_for_function(
                 "()=>document.querySelector('#warning').textContent.includes('目标位置触发关节限位')"
             )
             assert "0.26 mm" in page.locator("#warning").inner_text()
             assert page.locator("#execute-cart").is_disabled()
-            assert robot.motion(motion)["controller_alarm"]["groups"][0] == [18]
+            assert robot.query_state()["controller_alarm"]["groups"][0] == [18]
+            result = wait(
+                lambda: (
+                    r
+                    if (r := web._request("GET", "tcp-sequences/" + admission["plan_id"]))[
+                        "terminal"
+                    ]
+                    else None
+                )
+            )
+            assert result["action_status"] == 6 and result["status"] == "aborted"
+            assert result["error"] and not result["stop_confirmed"]
             assert sum(cmd.startswith("MovL(") for _, cmd in device.log) == 1
             assert not any(
                 cmd.startswith(("JointMovJ(", "ClearError(", "Continue(")) for _, cmd in device.log
@@ -601,12 +616,21 @@ def test_faulted_slider_preserves_driver_error_without_review(wide_dashboard):
 
 def arrivals(device, robot, task, review):
     assert len(review["segments"]) == 1
-    assert task["positions"] == pytest.approx(review["positions"])
+    standard = "plan_id" in task
+    assert (task["request"] if standard else task)["positions"] == pytest.approx(
+        review["positions"]
+    )
     wait(lambda: device.mode == 7, timeout=4)
     cmd = next(cmd for _, cmd in reversed(device.log) if cmd.startswith(("JointMovJ(", "MovL(")))
     args = [float(x) for x in cmd.split("(")[1].split(",")[:4]]
     if review["interpolation"] == "MovL":
-        assert task["controller"] == "forward_position_controller"
+        if standard:
+            assert (
+                task["request"]["sequence_profile"]["execution"]["controller"]
+                == "native_command_queue"
+            )
+        else:
+            assert task["controller"] == "forward_position_controller"
         assert (
             cmd.startswith("MovL(")
             and f"User=0,Tool=0,SpeedL={review['speed_l']},AccL={review['acc_l']}," in cmd
@@ -623,6 +647,14 @@ def arrivals(device, robot, task, review):
     assert wire == pytest.approx(review["positions"], abs=1e-7)
     device.q = wire
     device.mode = 5
+    if standard:
+        result = wait(
+            lambda: (r if (r := robot.motion(task["id"]))["status"] != "running" else None), 3
+        )
+        assert result["status"] == "succeeded" and result["stop_confirmed"], result
+        assert len(result["completed"]) == 1
+        assert result["completed"][0]["positions"] == pytest.approx(device.q, abs=1e-7)
+        return
     result = robot.wait_result(task, timeout=2)
     assert result["status"] == "succeeded", result
     if review["interpolation"] == "JointMovJ":
@@ -1402,12 +1434,18 @@ def test_point_review_is_one_use_and_bound_to_robot_start(wide_dashboard):
         device.q[2] = 0.1
         wait(lambda: robot.query_state()["positions"][2] < 0.1002)
         assert robot.submit_point(stale)["status"] == "rejected"
-        # A review cannot be reused through the other interpolation endpoint.
+        # The new TCP gateway has its own standard-request review store. It
+        # cannot execute or consume a legacy joint review. The legacy joint
+        # endpoint still consumes and rejects a mismatched Cartesian review.
         for args, route in [(dict(positions=q), "movel"), (dict(pose=m.fk(q)), "movej")]:
             review = robot.preview_point(**args, speed_j=10)
             with pytest.raises(RuntimeError):
                 web._request("POST", route, {"point_id": review["plan_id"]})
-            assert robot.submit_point(review)["status"] == "rejected"
+            if route == "movej":
+                assert robot.submit_point(review)["status"] == "rejected"
+            else:
+                with pytest.raises(RuntimeError):
+                    web._request("POST", route, {"point_id": review["plan_id"]})
         with pytest.raises(RuntimeError):
             web._request("POST", "movej", dict(point_id=stale["plan_id"], positions=q))
         assert not any(port == 30003 for port, _ in device.log)

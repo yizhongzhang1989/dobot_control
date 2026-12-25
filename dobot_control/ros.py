@@ -17,12 +17,19 @@ class Interface:
             from .action import Trajectory
 
             self.action = Trajectory(self)
-        if robot._curves_supported:
+        if (
+            robot._curves_supported
+            or (robot.point_allowed and robot.linear_acceleration)
+            or not robot.hardware
+        ):
             from robot_application_toolkit.moveit_process import ProcessSequenceServer
             from .moveit_sequence import NativeSequenceProvider
+            from .sim_sequence import SimSequenceProvider
             from .line_path import PULSE_TIMEOUT
 
-            provider = NativeSequenceProvider(robot)
+            provider = (
+                NativeSequenceProvider(robot) if robot.hardware else SimSequenceProvider(robot)
+            )
             self.sequence = ProcessSequenceServer(node, provider, heartbeat_timeout=PULSE_TIMEOUT)
             robot.sequence_provider = provider
             robot.sequence_profile = provider.profile()

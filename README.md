@@ -63,7 +63,10 @@ ros2 launch dobot_control dashboard.launch.py namespace:=/dobot dashboard_port:=
 三维视图使用越疆发布的五个 SolidWorks 导出网格。[模型来源、坐标及限制](docs/model.md)。
 在独立可写真机启动命令中同时指定 `wide_motion:=true point_motion:=true`，开放
 「关节 → 目标定位」和「TCP 移动」。输入目标、选择速度并核对后执行。
-每次执行只提交一个目标：TCP 使用原生 MovL，关节定位使用 JointMovJ 四轴联动。
+每次执行只提交一个目标：TCP 通过与特征点验证共用的标准 MoveIt sequence 服务/action，
+真机驱动将单段 LIN 适配为一条原生 MovL；关节定位使用 JointMovJ 四轴联动。
+TCP 页面失联时取消原 action，并核实保持与释放。实现及仿真/真机区别见
+[TCP 控制说明](docs/point-motion.md)。
 不能直达时预检拒绝，不自动抬升或绕行。自碰撞检查、避障、中间目标及执行顺序由上层负责。
 见[点到点操作与限制](docs/point-motion.md)。
 

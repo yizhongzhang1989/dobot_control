@@ -147,6 +147,20 @@ def exercise_web_transport(web, client, port):
                 async with session.post(base + "/api/stream/" + kind, json={}) as response:
                     assert response.status == 404
 
+    def tcp(end, via=None):
+        payload = dict(pose=end, frame="base", speed_j=100, acc_l=100)
+        if via is not None:
+            payload["via"] = via
+        preview = web._request("POST", "point-preview", payload)
+        record = web._request("POST", "movel", {"point_id": preview["plan_id"]})
+        deadline = time.monotonic() + 10
+        while not record["terminal"] and time.monotonic() < deadline:
+            record = web._request("POST", "tcp-sequences/" + preview["plan_id"] + "/heartbeat", {})
+            time.sleep(0.1)
+        assert record["status"] == "succeeded", record["error"]
+        assert record["action_status"] == 4 and record["stop_confirmed"]
+        assert client.motion(record["id"])["stop_confirmed"]
+
     try:
         web.enable()
         start = client.query_state()["tcp_pose"]
@@ -155,10 +169,16 @@ def exercise_web_transport(web, client, port):
         via["position"][1] += 0.001
         end = copy.deepcopy(start)
         end["position"][0] += 0.002
-        assert web.wait(web.movec(via, end, duration=0.75))["status"] == "succeeded"
+        with pytest.raises(RuntimeError, match="HTTP 422") as rejected:
+            web.movec(via, end, duration=0.75)
+        import json
+
+        assert "标准序列" in json.loads(str(rejected.value).split(": ", 1)[1])["detail"]
+        tcp(end, via)
         actual = client.query_state()
         assert actual["tcp_pose"]["position"] == pytest.approx(end["position"], abs=0.0001)
-        assert web.wait(web.movel(start, duration=0.6))["status"] == "succeeded"
+        tcp(start)
+        web.enable()  # Explicitly reacquire after the sequence's confirmed release.
         task = web.trajectory(
             [{"positions": [0.0, 0.12, 0.8, 0.02], "time_from_start": 0.4}],
             list(reversed(actual["joint_names"])),

@@ -17,7 +17,8 @@ from robot_application_toolkit.control_lease import control_scope
 from robot_application_toolkit.motion_sequence import CartesianSequence, parse_sequence
 from robot_application_toolkit.sequence_evidence import SequenceEvidence
 
-from . import curved, model as m, point
+from . import curved, model as m, point, wide
+from .single_sequence import NativePointRun
 from .line_path import PULSE_TIMEOUT
 
 PIPELINE = "dobot_native"
@@ -56,7 +57,7 @@ def percentage(value):
     return ratio
 
 
-def native_path(sequence, area):
+def native_path(sequence, area, *, scale=1.0):
     if sequence.group != "arm" or sequence.base_frame != "base_link" or sequence.link != "flange":
         raise ValueError("M1 sequence requires arm / base_link / flange")
     if set(sequence.joint_names) != set(m.NAMES):
@@ -96,6 +97,25 @@ def native_path(sequence, area):
             item["via"] = solve(segment.via, previous)
         segments.append(item)
         previous = goal
+    if len(segments) == 1:
+        segment, item = sequence.segments[0], segments[0]
+        if segment.via is not None or segment.blend_radius:
+            raise ValueError("M1 单段序列只支持精确到位的 LIN；CIRC 需使用多段原生曲线")
+        if (
+            math.hypot(*sequence.target_offset[:2]) > 1e-8
+            and abs(sum(item["positions"][i] - start[i] for i in (0, 1, 3))) > 1e-7
+        ):
+            raise ValueError("偏心 TCP 旋转时原生 MovL 不能保证 TCP 直线；请保持姿态或选择法兰")
+        move = point.plan(
+            start,
+            item["positions"],
+            area,
+            item["speed"],
+            scale,
+            straight=True,
+            acc_l=item["acceleration"],
+        )
+        return start, segments, [move]
     moves = curved.plan(start, segments, area)
     # Preserve non-overlapping MoveIt blend regions. M1 only performs native
     # lookahead on the original C1 path; it never invents a fillet of this radius.
@@ -109,12 +129,13 @@ def native_path(sequence, area):
 
 class NativeSequenceProvider:
     def __init__(self, robot):
-        if not robot._curves_supported:
-            raise ValueError("Loaded controller has no native curve execution")
+        if not robot._curves_supported and not (robot.point_allowed and robot.linear_acceleration):
+            raise ValueError("Loaded controller has no native TCP sequence execution")
         self.robot = robot
         self.evidence = SequenceEvidence()
 
     def profile(self):
+        single = self.robot.point_allowed and self.robot.linear_acceleration
         return dict(
             evidence_schema=1,
             start_pose_field="kinematic_tcp_pose",
@@ -125,13 +146,14 @@ class NativeSequenceProvider:
             group="arm",
             base_frame="base_link",
             link="flange",
-            max_items=self.robot._curve_max_segments,
-            min_items=2,
+            max_items=max(1, self.robot._curve_max_segments),
+            min_items=1 if single else 2,
+            single_item_planners=["LIN"] if single else [],
             velocity_scale=[0.01, 1.0],
             acceleration_scale=[0.01, 1.0],
             scale_resolution=0.01,
-            planners=["LIN", "CIRC"],
-            blending="tangent_only",
+            planners=["LIN", "CIRC"] if self.robot._curves_supported else ["LIN"],
+            blending="tangent_only" if self.robot._curves_supported else "none",
             planned_trajectory_timing="untimed_geometry",
             collision_checked=False,
             producer_heartbeat=True,
@@ -163,14 +185,18 @@ class NativeSequenceProvider:
         sequence = (
             request
             if isinstance(request, CartesianSequence)
-            else parse_sequence(request, max_items=robot._curve_max_segments, pipelines=[PIPELINE])
+            else parse_sequence(
+                request, max_items=max(1, robot._curve_max_segments), pipelines=[PIPELINE]
+            )
         )
         with robot._lock:
             state = robot.state()
             if issue := point.review_issue(state, 0.12):
                 raise RuntimeError(issue)
             identity = point.identity(state)
-        start, segments, moves = native_path(sequence, robot.workspace)
+        start, segments, moves = native_path(
+            sequence, robot.workspace, scale=robot.parameters.values["motion.step_scale"]
+        )
         if not m.near(start, m.start_positions(state), m.REST_RANGE):
             raise RuntimeError("Sequence start differs from measured robot state")
         with robot._lock:
@@ -178,9 +204,15 @@ class NativeSequenceProvider:
                 raise RuntimeError("Controller changed during sequence planning")
         # This method releases its own lock during expensive path geometry.
         # An outer lock would starve state publication and stop on long paths.
-        review = robot._preview_curves(segments, start=start)
-        if review["identity"] != identity:
-            raise RuntimeError("Controller changed during sequence planning")
+        if len(segments) == 1:
+            if issue := wide.setup_issue(state):
+                raise RuntimeError(issue)
+            if not robot.point_allowed or not robot.linear_acceleration:
+                raise RuntimeError("当前驱动未开放原生 TCP 单段运动及独立 AccL")
+        else:
+            review = robot._preview_curves(segments, start=start)
+            if review["identity"] != identity:
+                raise RuntimeError("Controller changed during sequence planning")
         # This pipeline returns an untimed geometric plan. Native firmware owns
         # timing; do not fabricate timestamps or advertise ExecuteTrajectory.
         path = [
@@ -224,13 +256,38 @@ class NativeSequenceProvider:
                     # The existing attachment transaction serializes admission
                     # while leaving measured state publication and stop live.
                     robot._arm(attach=snapshot)
-                review = robot._preview_curves(prepared.segments, start=prepared.start)
-                with robot._lock:
-                    check()
-                    task = robot._start_curves(review["plan_id"])
-                run = NativeSequenceRun(
-                    robot, task["id"], goal_id, self.evidence, sequence, prepared.segments
-                )
+                if len(prepared.segments) == 1:
+                    with robot._lock:
+                        check()
+                        state = robot._ready()
+                        target = prepared.segments[0]
+                        move = point.validate_move(
+                            target["positions"],
+                            state.get("wide_anchor") or prepared.start,
+                            state,
+                            state.get("hardware_anchor") or prepared.start,
+                            robot.workspace,
+                            target["speed"],
+                            robot.parameters.values["motion.step_scale"],
+                            straight=True,
+                            acc_l=target["acceleration"],
+                        )
+                        task = robot._submit(
+                            "point",
+                            m.start_positions(state),
+                            target["positions"],
+                            robot._generation,
+                            wide=move,
+                        )
+                    run = NativePointRun(robot, task["id"], goal_id, self.evidence, sequence)
+                else:
+                    review = robot._preview_curves(prepared.segments, start=prepared.start)
+                    with robot._lock:
+                        check()
+                        task = robot._start_curves(review["plan_id"])
+                    run = NativeSequenceRun(
+                        robot, task["id"], goal_id, self.evidence, sequence, prepared.segments
+                    )
                 yield run
                 succeeded = run.succeeded
             finally:

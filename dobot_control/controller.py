@@ -185,7 +185,22 @@ class Controller(Motions, Configuration):
                 instance_id=self.instance,
                 read_only=not self.writable,
                 control_framework="ros2_control",
-                moveit_sequence=getattr(self, "sequence_profile", None),
+                moveit_sequence=self.sequence_provider.profile()
+                if getattr(self, "sequence_provider", None)
+                else None,
+                tcp_sequence_limits=(
+                    point.limits(self.workspace, linear_acceleration=self.linear_acceleration)
+                    if self.hardware and self.point_allowed
+                    else dict(
+                        max_linear_speed=100,
+                        max_linear_acceleration=100,
+                        linear_directions={
+                            k: dict(default_acc_l=100) for k in ("up", "down", "horizontal")
+                        },
+                    )
+                    if not self.hardware
+                    else None
+                ),
                 self_collision_check=False,
                 control_rate_hz=125.0,
                 feedback_timeout=0.2,

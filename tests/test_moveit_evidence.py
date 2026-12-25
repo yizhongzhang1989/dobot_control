@@ -14,13 +14,35 @@ def test_native_contract_does_not_claim_timed_execution_or_pilz():
     from robot_application_toolkit.sequence_capabilities import describe_profile, validate_profile
 
     profile = NativeSequenceProvider(
-        SimpleNamespace(_curve_max_segments=1024, _curves_supported=True)
+        SimpleNamespace(
+            _curve_max_segments=1024,
+            _curves_supported=True,
+            point_allowed=True,
+            linear_acceleration=True,
+        )
     ).profile()
     validate_profile(profile, 4)
     assert profile["execution"]["controller"] == "native_command_queue"
     assert profile["planned_trajectory_timing"] == "untimed_geometry"
     assert "Pilz" not in describe_profile(profile)["implementation"]
-    assert "单段不支持" in describe_profile(profile)["capacity"]
+    assert profile["min_items"] == 1 and profile["single_item_planners"] == ["LIN"]
+    assert "支持单段 LIN" in describe_profile(profile)["capacity"]
+
+
+def test_point_only_firmware_advertises_one_lin_without_curve_capability():
+    from robot_application_toolkit.sequence_capabilities import validate_profile
+
+    provider = NativeSequenceProvider(
+        SimpleNamespace(
+            _curve_max_segments=0,
+            _curves_supported=False,
+            point_allowed=True,
+            linear_acceleration=True,
+        )
+    )
+    profile = validate_profile(provider.profile(), 4)
+    assert profile["min_items"] == profile["max_items"] == 1
+    assert profile["planners"] == ["LIN"] and profile["blending"] == "none"
 
 
 def test_native_rates_normalize_observations_without_losing_mixed_values():
