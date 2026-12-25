@@ -136,6 +136,22 @@ class NativeSequenceProvider:
             collision_checked=False,
             producer_heartbeat=True,
             producer_heartbeat_timeout_s=PULSE_TIMEOUT,
+            execution=dict(
+                planner="driver_native_geometry",
+                controller="native_command_queue",
+                cancel="goal_uuid",
+                completion="hold_and_release",
+                producer_loss="hold_and_release",
+            ),
+            observation=dict(
+                source="30004",
+                position="measured_joints_fk",
+                rates=[
+                    dict(key="speed", label="SpeedL", unit="%"),
+                    dict(key="acceleration", label="AccL", unit="%"),
+                    dict(key="global_speed", label="全局倍率", unit="%"),
+                ],
+            ),
             rate_basis=dict(
                 source="Dobot per-command SpeedL and AccL; global firmware override is separate",
                 units="firmware percent; not SI speed or measured acceleration",
@@ -261,6 +277,7 @@ class NativeSequenceRun:
         )
         for raw in reply["completed"]:
             record = copy.deepcopy(raw)
+            record["observed_rates"] = normalized_rates(raw.get("measured_speeds"))
             segment = self.sequence.segments[record["segment"]]
             record["endpoint_kind"] = "tangent_join" if segment.blend_radius else "exact_stop"
             record["native_endpoint_within_tolerance"] = raw["endpoint_observed"]
@@ -289,3 +306,28 @@ class NativeSequenceRun:
             raise RuntimeError(reply["error"] or "Native sequence interrupted")
         self.succeeded = reply["status"] == "succeeded"
         return reply["status"]
+
+
+def normalized_rates(raw):
+    """Translate firmware observations only; keep the original record alongside them."""
+    if (
+        not isinstance(raw, dict)
+        or raw.get("source") != "30004"
+        or type(raw.get("samples")) is not int
+        or raw["samples"] <= 0
+    ):
+        return None
+    values = {}
+    for key, native in (
+        ("speed", "speed_l"),
+        ("acceleration", "acc_l"),
+        ("global_speed", "override_seen"),
+    ):
+        observed = raw.get(native)
+        if (
+            isinstance(observed, list)
+            and observed
+            and all(type(v) in (int, float) and 0 <= v <= 100 for v in observed)
+        ):
+            values[key] = sorted(set(observed))
+    return dict(source="30004", samples=raw["samples"], values=values)

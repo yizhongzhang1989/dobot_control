@@ -10,6 +10,37 @@ from dobot_control import model as m
 from dobot_control.moveit_sequence import NativeSequenceProvider, NativeSequenceRun
 
 
+def test_native_contract_does_not_claim_timed_execution_or_pilz():
+    from robot_application_toolkit.sequence_capabilities import describe_profile, validate_profile
+
+    profile = NativeSequenceProvider(
+        SimpleNamespace(_curve_max_segments=1024, _curves_supported=True)
+    ).profile()
+    validate_profile(profile, 4)
+    assert profile["execution"]["controller"] == "native_command_queue"
+    assert profile["planned_trajectory_timing"] == "untimed_geometry"
+    assert "Pilz" not in describe_profile(profile)["implementation"]
+    assert "单段不支持" in describe_profile(profile)["capacity"]
+
+
+def test_native_rates_normalize_observations_without_losing_mixed_values():
+    from copy import deepcopy
+
+    from dobot_control.moveit_sequence import normalized_rates
+
+    raw = dict(source="30004", samples=31, speed_l=[50, 100], acc_l=[50], override_seen=[100.0])
+    original = deepcopy(raw)
+    assert normalized_rates(raw) == dict(
+        source="30004",
+        samples=31,
+        values=dict(speed=[50, 100], acceleration=[50], global_speed=[100.0]),
+    )
+    assert raw == original
+    assert normalized_rates(dict(raw, source="command")) is None
+    assert normalized_rates(dict(raw, samples=0)) is None
+    assert normalized_rates(dict(raw, speed_l=[True]))["values"].get("speed") is None
+
+
 def test_command_limit_error_identifies_joint_value_and_unchanged_bounds():
     with pytest.raises(ValueError, match=r"J1=86\.0000°.*\[-85\.0000, 85\.0000\]°"):
         m.checked([86 * m.SCALE[0], 0, 0.1, 0])
