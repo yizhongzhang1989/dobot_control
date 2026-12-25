@@ -23,8 +23,13 @@ POWER_SHIFT = tuple(a + b for a, b in zip(TOL, REST_RANGE))
 
 def checked(q):
     q = vector(q)
-    if any(not lo <= v <= hi for v, (lo, hi, _) in zip(q, BOUNDS)):
-        raise ValueError("outside M1 Pro command envelope")
+    for i, (value, (lo, hi, _)) in enumerate(zip(q, BOUNDS)):
+        if not lo <= value <= hi:
+            unit = "mm" if i == 2 else "°"
+            raise ValueError(
+                f"outside M1 Pro command envelope: J{i + 1}={value / SCALE[i]:.4f}{unit}, "
+                f"allowed [{lo / SCALE[i]:.4f}, {hi / SCALE[i]:.4f}]{unit}"
+            )
     return q
 
 

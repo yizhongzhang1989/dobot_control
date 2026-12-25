@@ -64,6 +64,27 @@ def controller(tmp_path):
     c.close()
 
 
+def test_hardware_native_tcp_and_joint_fk_remain_distinct(tmp_path):
+    class Transport(SimTransport):
+        def read(self):
+            state = super().read()
+            pose = m.fk(state["positions"])
+            pose["position"][0] += 1e-6
+            return dict(
+                state, backend="hardware", read_only=True, tcp_pose=pose, firmware_input="idle"
+            )
+
+    c = Controller(Transport(), FrameModel(), root=tmp_path, backend="hardware")
+    try:
+        state = c.state()
+        assert state["kinematic_tcp_pose"] == c.model.fk(state["positions"])
+        assert state["tcp_pose"]["position"][0] == pytest.approx(
+            state["kinematic_tcp_pose"]["position"][0] + 1e-6, abs=1e-12
+        )
+    finally:
+        c.close()
+
+
 @pytest.mark.parametrize("blocked", ["select", "authorize"])
 def test_slow_admission_allows_read_and_stop_without_late_publish(tmp_path, monkeypatch, blocked):
     from dobot_control import admission
@@ -125,6 +146,76 @@ def test_slow_admission_allows_read_and_stop_without_late_publish(tmp_path, monk
         c.close()
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_slow_attachment_keeps_reads_live_and_cannot_rearm_after_stop(
+    tmp_path, monkeypatch, cancel
+):
+    from dobot_control import admission
+
+    marker = tmp_path / "cancel"
+    marker.touch()
+    monkeypatch.setenv(admission.CANCEL_ENV, str(marker))
+    entered, resume = threading.Event(), threading.Event()
+    enabled, failures = [], []
+
+    class Transport(SimTransport):
+        def read(self):
+            s = super().read()
+            s["ros2_control"]["verified_stop_recovery"] = True
+            return dict(
+                s,
+                backend="hardware",
+                firmware_input="idle",
+                robot_mode=5,
+                attachable=True,
+                feedback_generation=0,
+                takeover_generation=0,
+            )
+
+        def set_enabled(self, value):
+            enabled.append(value)
+            super().set_enabled(value)
+
+    def authorize(transport, snapshot, epoch):
+        entered.set()
+        assert resume.wait(2)
+        if admission.cancel_generation() != epoch:
+            raise RuntimeError("Attachment cancelled")
+
+    monkeypatch.setattr(admission, "authorize_attach", authorize)
+    c = Controller(Transport(), FrameModel(), root=tmp_path, backend="hardware", allow_motion=True)
+    c.transport.device.enable(True)
+
+    def attach():
+        try:
+            c._arm(attach=c.transport.read())
+        except Exception as exc:
+            failures.append(exc)
+
+    thread = threading.Thread(target=attach)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert c.state()["mode"] == "attaching"
+        with pytest.raises(RuntimeError, match="attachment"):
+            c.enable()
+        with pytest.raises(RuntimeError, match="attachment"):
+            c.configure_settings({}, None)
+        if cancel:
+            assert not c.stop()["stop_unconfirmed"]
+        resume.set()
+        thread.join(1)
+        assert not thread.is_alive()
+        if cancel:
+            assert failures and not enabled and not c.armed
+        else:
+            assert not failures and enabled == [True] and c.armed
+    finally:
+        resume.set()
+        thread.join(1)
+        c.close()
+
+
 @pytest.mark.parametrize(
     "q", [[0.3, -1, 0.081, 2.0], [-0.5, 0.8, 0.06, -4.0], [0.2, 0.9, 0.15, 5.9]]
 )
@@ -137,6 +228,84 @@ def test_bad_pose():
         m.ik(m.pose(0.45, 0.0, 0.12, 0.0), [0.0, 0.9, 0.12, 0.0])
     with pytest.raises(ValueError):
         m.xyzr(dict(position=[0.0, 0.0, 0.0], orientation=[0.5, 0.0, 0.0, 1.0]))
+
+
+def test_overlapping_stops_share_one_cancellation_epoch(controller, monkeypatch):
+    from dobot_control import admission
+
+    c = controller
+    entered, finish = threading.Event(), threading.Event()
+    signals, results = [], []
+    monkeypatch.setattr(c, "hardware", True)
+    monkeypatch.setattr(admission, "cancel_pending", lambda: signals.append("cancel"))
+    monkeypatch.setattr(c, "state", lambda: {})
+
+    def hold(*args, **kwargs):
+        entered.set()
+        assert finish.wait(2)
+
+    monkeypatch.setattr(c, "_hold", hold)
+    first = threading.Thread(target=lambda: results.append(c.stop()))
+    second = threading.Thread(target=lambda: results.append(c.stop()))
+    first.start()
+    assert entered.wait(1)
+    second.start()
+    deadline = time.monotonic() + 1
+    while c._stop_callers != 2 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert c._stop_callers == 2
+    assert signals == ["cancel"] and c.stopping.is_set()
+    finish.set()
+    first.join(2)
+    second.join(2)
+    assert not first.is_alive() and not second.is_alive()
+    assert len(results) == 2 and not c.stopping.is_set()
+    c.stop()
+    assert signals == ["cancel", "cancel"]
+
+
+@pytest.mark.parametrize("fresh_inactive", [True, False])
+def test_stop_recovery_after_publication_race_requires_fresh_inactive_fault(
+    controller, monkeypatch, fresh_inactive
+):
+    from dobot_control import admission
+
+    c = controller
+    c.enable()
+    monkeypatch.setattr(c, "hardware", True)
+    events = []
+    original_read, original_hold = c.transport.read, c.transport.hold
+    failed = False
+
+    def read():
+        data = original_read()
+        data["ros2_control"]["stopping"] = False
+        if failed:
+            data["errors"] = ["native cancellation raced the published snapshot"]
+            data["connected"] = fresh_inactive
+        return data
+
+    def hold():
+        nonlocal failed
+        events.append("hold")
+        original_hold()
+        if events.count("hold") == 1:
+            failed = True
+            raise RuntimeError("Fault latched; explicit stop recovery authorization required")
+        failed = False
+
+    monkeypatch.setattr(c.transport, "read", read)
+    monkeypatch.setattr(c.transport, "hold", hold)
+    monkeypatch.setattr(admission, "cancel_pending", lambda: None)
+    monkeypatch.setattr(admission, "authorize_recovery", lambda _: events.append("recover"))
+    if fresh_inactive:
+        assert not c.stop()["stop_unconfirmed"]
+        assert events == ["hold", "recover", "hold"]
+    else:
+        with pytest.raises(RuntimeError, match="stop unconfirmed"):
+            c.stop()
+        assert events == ["hold"]
+        assert c.stop_unconfirmed
 
 
 @pytest.mark.parametrize(

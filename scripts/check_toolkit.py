@@ -21,7 +21,14 @@ def check(root):
             "cartesian_preview",
             "configuration_parameters",
             "control_transport",
+            "control_lease",
             "motion_planning",
+            "motion_sequence",
+            "moveit_client",
+            "moveit_process",
+            "moveit_server",
+            "sequence_errors",
+            "sequence_evidence",
             "ros2_control",
             "ros_control",
             "ros_parameters",
@@ -34,7 +41,7 @@ def check(root):
     missing = [str(p.relative_to(root)) for p in required if not p.is_file()]
     if missing:
         raise SystemExit(
-            "Incompatible toolkit checkout; use the station's ROS parameter and TCP version. Missing: "
+            "Incompatible toolkit checkout; ROS parameters, TCP and MoveIt sequences are required. Missing: "
             + ", ".join(missing)
         )
     if "class RosControlUnavailable(" not in (package / "ros_state.py").read_text():

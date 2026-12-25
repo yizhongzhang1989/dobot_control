@@ -13,6 +13,8 @@ import threading
 import time
 import uuid
 
+from robot_application_toolkit.control_lease import ControlLease
+
 from . import admission, model as m, wide, point, line_path, curve_path
 from .configuration import Configuration
 from .hardware import STEP, FREEZE_LIMIT
@@ -43,9 +45,15 @@ class Controller(Motions, Configuration):
         self.model = model
         self.instance = uuid.uuid4().hex
         self._lock = threading.RLock()
+        # Standard sequence actions reserve the command source through hold.
+        # Without an active sequence, ordinary ROS commands remain shared.
+        self.sequence_lease = ControlLease(lock=self._lock)
         self.closed = threading.Event()
         self.stopping = threading.Event()
+        self._stop_signal_lock = threading.RLock()
+        self._stop_callers = 0
         self.armed = False
+        self._arming_thread = None
         self._stop_latched = False
         self.anchor = None
         self.fault = ""
@@ -158,6 +166,8 @@ class Controller(Motions, Configuration):
                 capabilities.append("linear_path")
             if self._curves_supported:
                 capabilities.append("native_curve_path")
+            if getattr(self, "sequence_profile", None):
+                capabilities.append("moveit_sequence")
             if not self.hardware:
                 capabilities += [
                     "trajectory",
@@ -175,6 +185,7 @@ class Controller(Motions, Configuration):
                 instance_id=self.instance,
                 read_only=not self.writable,
                 control_framework="ros2_control",
+                moveit_sequence=getattr(self, "sequence_profile", None),
                 self_collision_check=False,
                 control_rate_hz=125.0,
                 feedback_timeout=0.2,
@@ -325,6 +336,7 @@ class Controller(Motions, Configuration):
                 and not s["errors"]
                 and not self.active
                 and not self.stopping.is_set()
+                and self._arming_thread is None
                 and not guiding
             )
             ready = bool(available and self.armed and s.get("command_ready"))
@@ -360,6 +372,8 @@ class Controller(Motions, Configuration):
                 mode = "running"
             elif self.jog_session:
                 mode = self.jog_session["kind"]
+            elif self._arming_thread is not None:
+                mode = "attaching"
             elif s["errors"] or self.fault:
                 mode = "fault"
             elif teach.get("pending") or s.get("drag"):
@@ -410,6 +424,10 @@ class Controller(Motions, Configuration):
                 last_fault=copy.deepcopy(self.last_fault),
                 flange_pose=flange,
                 tcp_pose=self.model.tcp_pose(flange) if flange else None,
+                # Native ToolVectorActual and QActual are separate firmware
+                # observations. Preserve both: Cartesian sequence geometry must
+                # start at the FK of the exact joint sample in its start state.
+                kinematic_tcp_pose=self.model.fk(q) if q else None,
                 target_positions=target,
                 target_tcp_pose=self.model.fk(target) if target else None,
             )
@@ -438,13 +456,24 @@ class Controller(Motions, Configuration):
     def _require(self):
         if not self.writable or self.closed.is_set() or self.stopping.is_set():
             raise RuntimeError("Read-only, closed or stopping controller")
+        self._arming_guard()
+
+    def _arming_guard(self):
+        if self._arming_thread not in (None, threading.get_ident()):
+            raise RuntimeError("Controller attachment is in progress")
 
     def _ready(self):
         self._require()
+        self._sequence_guard()
         s = self.state()
         if not (s["command_ready"] or s.get("attach_pending")):
             raise RuntimeError("Motion gate closed: verify feedback, stop and enable")
         return s
+
+    def _sequence_guard(self):
+        self._arming_guard()
+        if self.sequence_lease.snapshot()["active"]:
+            self.sequence_lease.require()
 
     def hold_reference(self, *, action, candidate, confirmed):
         """Accept only the exact measured, disabled stop. Never issue a motion or power command."""
@@ -495,6 +524,7 @@ class Controller(Motions, Configuration):
 
     def _arm(self, attach=None):
         with self._lock:
+            self._sequence_guard()
             cancel_epoch = None
             self._require()
             if self._dispatch_thread and self._dispatch_thread.is_alive():
@@ -538,16 +568,35 @@ class Controller(Motions, Configuration):
                     raise RuntimeError("上次控制会话未正常结束，请核对停点；这不是机器人定位误差")
                 if issue := self._enable_issue(data, self.frames()):
                     raise RuntimeError(issue)
-            try:
-                self.transport.select(None)
+            # Keep the existing serialized power-on path. Attachment has no
+            # power transition and uses a signed cancellation epoch; it can
+            # wait outside the state lock while preserving exclusive admission.
+            if attach is None:
+                return self._finish_arm(attach, cancel_epoch, self._generation)
+            self._arming_thread = threading.get_ident()
+            generation = self._generation
+        try:
+            return self._finish_arm(attach, cancel_epoch, generation)
+        finally:
+            with self._lock:
+                self._arming_thread = None
+
+    def _finish_arm(self, attach, cancel_epoch, generation):
+        try:
+            with self._lock:
+                if attach is None:
+                    self.transport.select(None)
                 self.transport.watchdog(True)
                 # Enabling blocks this loop while the drive changes mode.
                 # Thereafter only progress of the controller refreshes the
                 # watchdog, independent of dashboards or incoming commands.
                 self._heartbeat_deadline = time.monotonic() + 3.0
                 self._heartbeat_enabled = True
-                self._power(True, attach, cancel_epoch)
+            self._power(True, attach, cancel_epoch)
+            with self._lock:
                 self._require()
+                if generation != self._generation:
+                    raise RuntimeError("Controller stopped during attachment")
                 data = self.transport.read()
                 if not data["enabled"] or not data["command_ready"] or data["errors"]:
                     raise RuntimeError("Enable was not confirmed by the hardware")
@@ -556,11 +605,13 @@ class Controller(Motions, Configuration):
                 if self.hardware and not self.wide_allowed and self.anchor is None:
                     self.anchor = m.measured(m.start_positions(data))
                 self._generation += 1
+                self._arming_thread = None
                 self._event("已接入运行中的驱动" if attach is not None else "使能已确认")
                 return self.state()
-            except Exception as exc:
+        except Exception as exc:
+            with self._lock:
                 self._abort("Enable failed: " + str(exc))
-                raise
+            raise
 
     def _disable_in_alarm(self, state):
         """Use a single signed power-off transaction even with a latched manager."""
@@ -683,6 +734,7 @@ class Controller(Motions, Configuration):
         try:
             observed = self.transport.read()
             clear_id = None
+            recovery_sent = False
             if clear is not None:
                 clear_id = admission.authorize_clear_error(self.transport, *clear)
             elif (
@@ -696,8 +748,39 @@ class Controller(Motions, Configuration):
                 )
             ):
                 admission.authorize_recovery(self.transport)
+                recovery_sent = True
             started = time.monotonic()
-            self.transport.hold()
+            try:
+                self.transport.hold()
+            except RuntimeError:
+                # Cancelling a native queue can latch the manager between the
+                # published snapshot above and its stop callback. The first
+                # stop still closes the hardware gate. Only fresh inactive
+                # fault feedback permits the existing signed recovery step;
+                # never replay a motion or treat a missing stop ACK as success.
+                if not (recover and self.hardware and not recovery_sent and clear is None):
+                    raise
+                deadline = time.monotonic() + 0.6
+                while True:
+                    current = self.transport.read()
+                    graph = current.get("ros2_control", {})
+                    if (
+                        current.get("connected")
+                        and current.get("driver_monotonic", 0) > started
+                        and not current.get("command_ready")
+                        and not any(graph.get(k, True) for k in ("armed", "claimed", "stopping"))
+                        and (
+                            current.get("errors")
+                            or current.get("recovery_required")
+                            or current.get("stop_unconfirmed")
+                        )
+                    ):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+                admission.authorize_recovery(self.transport)
+                self.transport.hold()
             self._heartbeat_enabled = False
             self.transport.watchdog(False)
             deadline = time.monotonic() + 1.2
@@ -732,22 +815,33 @@ class Controller(Motions, Configuration):
         self._event("已确认保持 · " + reason, "error" if failed else "info")
 
     def request_stop(self):
-        self.stopping.set()
-        self._heartbeat_enabled = False
-        if self.hardware and self.writable:
-            admission.cancel_pending()
+        with self._stop_signal_lock:
+            if self.stopping.is_set():
+                return
+            self.stopping.set()
+            self._heartbeat_enabled = False
+            if self.hardware and self.writable:
+                admission.cancel_pending()
 
     def stop(self):
         if not self.writable:
             raise RuntimeError("Read-only hardware: no stop sent")
-        self.request_stop()
+        # Signal immediately, before waiting for the controller lock, but do
+        # not invalidate another caller's in-flight signed recovery. The stop
+        # gate stays closed until every overlapping caller has finished.
+        with self._stop_signal_lock:
+            self._stop_callers += 1
+            self.request_stop()
         try:
             with self._lock:
                 self._hold("explicit stop", recover=True)
                 self.fault = ""
                 return self.state()
         finally:
-            self.stopping.clear()
+            with self._stop_signal_lock:
+                self._stop_callers -= 1
+                if not self._stop_callers:
+                    self.stopping.clear()
 
     def _abort(self, reason, feedback=None):
         # A successful hold changes the firmware task and clears the command

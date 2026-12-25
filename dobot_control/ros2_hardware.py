@@ -1154,7 +1154,11 @@ class Backend(NativeCurveBackend):
             freedrive=dict(available=False, active=False, confirmed=False),
         )
 
-    def enable(self, enabled):
+    def enable_observed(self, enabled, observe):
+        """Let the manager publish fresh read-only samples between diagnostics."""
+        return self.enable(enabled, observe=observe)
+
+    def enable(self, enabled, *, observe=None):
         if type(enabled) is not bool or self.closed or not self.writable:
             raise RuntimeError("explicit writable enable/disable required")
         if self.sim:
@@ -1253,7 +1257,12 @@ class Backend(NativeCurveBackend):
             self.wide_anchor or q, wide.held_position(q, self.anchor), wide.ROUNDING, self.workspace
         ):
             raise RuntimeError("Starting pose outside the large-travel workcell")
-        if protocol.dashboard_issues(before, *protocol.read_dashboard(self.device.host)):
+        dashboard = (
+            protocol.read_dashboard(self.device.host)
+            if observe is None
+            else protocol.read_dashboard(self.device.host, observe=observe)
+        )
+        if protocol.dashboard_issues(before, *dashboard):
             raise RuntimeError("firmware state and actual feedback disagree")
         if self.anchor is not None and not m.near(q, self.anchor, STEP):
             raise RuntimeError("outside original commissioning envelope")

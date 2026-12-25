@@ -140,6 +140,8 @@ class Device:
                     if not cmd:
                         return
                     self.log.append((port, cmd))
+                    if cmd in ("RobotMode()", "GetAngle()", "GetPose()", "GetErrorID()"):
+                        time.sleep(getattr(self, "dashboard_delay", 0.0))
                     error, value = 0, ""
                     if cmd in self.dashboard_override:
                         value = self.dashboard_override[cmd]

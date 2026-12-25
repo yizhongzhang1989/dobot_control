@@ -296,7 +296,8 @@ def test_attaching_to_powered_drive_never_powers_it_back_on(device):
 
 
 @pytest.mark.parametrize("change", ["disable", "drag", "move", "position"])
-def test_attachment_rechecks_device_after_dashboard_queries(device, monkeypatch, change):
+@pytest.mark.parametrize("observed", [False, True])
+def test_attachment_rechecks_device_after_dashboard_queries(device, monkeypatch, change, observed):
     device.mode = 5
     with closing(backend()) as c:
         wait(lambda: c.read()["attachable"])
@@ -315,8 +316,14 @@ def test_attachment_rechecks_device_after_dashboard_queries(device, monkeypatch,
             return result
 
         monkeypatch.setattr(protocol, "read_dashboard", changed)
+        samples = []
         with pytest.raises(RuntimeError, match="changed before sending"):
-            c.enable(True)
+            if observed:
+                c.enable_observed(True, lambda: samples.append(c.read()))
+            else:
+                c.enable(True)
+        if observed:
+            assert len(samples) == 4 and all(s["connected"] for s in samples)
         assert not c.armed
         assert all(
             cmd in ("RobotMode()", "GetAngle()", "GetPose()", "GetErrorID()")

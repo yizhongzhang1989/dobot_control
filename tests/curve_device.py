@@ -50,7 +50,8 @@ class CurveDevice(Device):
         with self.mutex:
             self.queue.clear()
             self.cancel_generation += 1
-            self.mode = 5
+            if self.mode != 4:
+                self.mode = 5
 
     def serve(self, port, sock):
         if port == 29999:

@@ -8,5 +8,5 @@ toolkit="$(realpath "$1")"
 cd "$(dirname "$0")/.."
 python3 scripts/check_toolkit.py "$toolkit/ros2"
 DOBOT_BUILD_ONLY=1 source scripts/env.sh
-"${DOBOT_CONTROL_PYTHON:-python3}" -c 'import aiohttp, redis, scipy; from control_msgs.action import FollowJointTrajectory'
+"${DOBOT_CONTROL_PYTHON:-python3}" -c 'import aiohttp, redis, scipy; from control_msgs.action import FollowJointTrajectory; from moveit_msgs.action import MoveGroupSequence'
 colcon build --paths . "$toolkit"/ros2/* --packages-up-to dobot_control

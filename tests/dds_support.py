@@ -72,6 +72,65 @@ def firmware():
                 t.join(timeout=0.5)
 
 
+def _curve_firmware_worker(connection):
+    # Long ROS request conversion in the test client must not pause the wire
+    # producer. The real robot is also independent of that Python interpreter.
+    from curve_device import CurveDevice
+
+    global Device
+    Device = CurveDevice
+    with firmware() as device:
+        try:
+            connection.send(True)
+            while True:
+                operation, name, value = connection.recv()
+                if operation == "close":
+                    break
+                if operation == "get":
+                    connection.send(getattr(device, name))
+                else:
+                    setattr(device, name, value)
+                    connection.send(None)
+        finally:
+            device.close()
+            connection.close()
+
+
+@contextmanager
+def curve_firmware_process():
+    import multiprocessing
+
+    context = multiprocessing.get_context("spawn")
+    connection, child = context.Pipe()
+    process = context.Process(target=_curve_firmware_worker, args=(child,))
+    process.start()
+    child.close()
+
+    class Remote:
+        def __getattr__(self, name):
+            connection.send(("get", name, None))
+            assert connection.poll(5), "Isolated firmware did not reply"
+            return connection.recv()
+
+        def __setattr__(self, name, value):
+            connection.send(("set", name, value))
+            assert connection.poll(5), "Isolated firmware did not reply"
+            connection.recv()
+
+    try:
+        assert connection.poll(5) and connection.recv(), "Isolated firmware did not start"
+        yield Remote()
+    finally:
+        if process.is_alive():
+            connection.send(("close", None, None))
+        process.join(5)
+        if process.is_alive():
+            process.kill()
+            process.join(2)
+        connection.close()
+        assert process.exitcode == 0
+
+
 @contextmanager
 def manager(
     tmp_path,

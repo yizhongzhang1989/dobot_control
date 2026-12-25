@@ -50,7 +50,15 @@ class Motions(JogControl, LinePath, CurvePath):
             self._action = None
             self._generation += 1
 
-    def motion(self, motion_id):
+    def motion(self, motion_id, *, cursor=None):
+        provider = getattr(self, "sequence_provider", None)
+        if (
+            provider is not None
+            and (evidence := provider.evidence.get(motion_id, cursor=cursor)) is not None
+        ):
+            return evidence
+        if cursor is not None:
+            raise ValueError("No sequence evidence for this UUID")
         with self._lock:
             if motion_id not in self.history:
                 raise ValueError("Unknown motion")

@@ -126,8 +126,12 @@ def main():
                 controller._controllers = {}
     finally:
         try:
-            if controller:
-                controller.close()
+            try:
+                if interface and hasattr(interface, "sequence"):
+                    interface.sequence.retire()
+            finally:
+                if controller:
+                    controller.close()
         finally:
             executor.shutdown(timeout_sec=3.0)
             if interface:

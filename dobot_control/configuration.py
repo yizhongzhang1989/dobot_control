@@ -30,6 +30,7 @@ class Configuration:
             return self.parameters.snapshot()
 
     def _stationary(self):
+        self._sequence_guard()
         if not self.writable or self.closed.is_set() or self.stopping.is_set():
             raise RuntimeError("Configuration writes require an available writable controller")
         if self.armed or self.jog_session or self.active:

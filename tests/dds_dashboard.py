@@ -433,7 +433,13 @@ def test_two_dashboards_and_ros_share_one_arm(wide_dashboard):
             for page in (a, b):
                 assert page.locator("#warning").is_hidden()
                 assert page.locator("#result").get_attribute("data-kind") != "error"
-                assert "重新使能" in page.locator("#command-state").inner_text()
+                # A stop releases control without removing physical enable.
+                # The UI reports readiness; it does not require a new enable
+                # merely because a different client stopped the robot.
+                assert page.locator("#command-state").inner_text().startswith("已停止 ·")
+            stopped = robot.query_state()
+            assert stopped["enabled"] and stopped["stop_latched"]
+            assert not any(stopped["ros2_control"][k] for k in ("armed", "claimed", "stopping"))
             enable(b)
             third = submit(b, 120)
             b.close()

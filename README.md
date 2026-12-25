@@ -92,6 +92,14 @@ Dashboard 只通过 ROS 访问控制服务。浏览器与工位客户端共享�
 | [诊断和测速](docs/performance-metrics.md) | 状态、动作记录、反馈趋势、原始帧测速及离线报告 |
 | [ROS 2 服务](docs/ros2-control.md) | 标准控制器、仿真轨迹、参数、读写权限、停止恢复与[原动作回查](docs/ros2-control.md#不中断记录程序的结果查询) |
 
+支持原生曲线路径的驱动另提供 `plan_sequence_path`（`moveit_msgs/srv/GetMotionSequence`）
+和 `sequence_move_group`（`moveit_msgs/action/MoveGroupSequence`），使用 `dobot_native` pipeline。
+预检不使能、不取控制权；执行要求已使能，并在原控制进程中完成原生队列、保持和释放。
+大型 ROS 消息由独立接口进程处理，该进程失联不自动重启或重发运动。
+客户端还需遵循工具库 `docs/moveit-sequences.md` 的 UUID 心跳和逐段观测契约；
+标准 action 本身不提供这些额外保证。SpeedL/AccL 请求为整数 1–100%，全局倍率单独记录，
+不以请求值补齐实测反馈；仅支持恒姿态相切连接，预检不做碰撞检测。
+
 关节顺序为 J1/J2/J3/J4，单位 rad、rad、**m**、rad。TCP 用米和 xyzw 四元数。
 仿真支持 MoveJ、MoveL、MoveC 和定时路点。仿真和真机均不接受外部伺服参考流。
 [模型与协议依据](docs/research.md)列出适用范围。读取状态的示例：
@@ -146,7 +154,7 @@ source install/setup.bash
 sudo apt install ros-humble-controller-manager ros-humble-joint-trajectory-controller \
   ros-humble-joint-state-broadcaster ros-humble-forward-command-controller \
   ros-humble-ros2controlcli ros-humble-control-msgs ros-humble-robot-state-publisher \
-  python3-dev python3-venv pybind11-dev
+  ros-humble-moveit-msgs python3-dev python3-venv pybind11-dev
 bash scripts/bootstrap.sh ../robot_application_toolkit
 bash scripts/build.sh ../robot_application_toolkit
 source scripts/env.sh

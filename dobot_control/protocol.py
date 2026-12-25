@@ -278,7 +278,7 @@ def read_alarm(host):
     return dict(groups=groups, message="；".join(notes) or "控制器处于报警模式，暂未返回报警码")
 
 
-def read_dashboard(host):
+def read_dashboard(host, *, observe=None):
     """Collect independent diagnostics even if one query is rejected by the firmware."""
     readings, failures = {}, {}
     for name in ("RobotMode", "GetAngle", "GetPose", "GetErrorID"):
@@ -305,6 +305,8 @@ def read_dashboard(host):
             readings[name] = value
         except (RuntimeError, ValueError, OSError, RecursionError) as exc:
             failures[name] = str(exc)
+        if observe is not None:
+            observe()
     return readings, failures
 
 

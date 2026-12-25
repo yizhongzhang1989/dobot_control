@@ -17,8 +17,19 @@ class Interface:
             from .action import Trajectory
 
             self.action = Trajectory(self)
+        if robot._curves_supported:
+            from robot_application_toolkit.moveit_process import ProcessSequenceServer
+            from .moveit_sequence import NativeSequenceProvider
+            from .line_path import PULSE_TIMEOUT
+
+            provider = NativeSequenceProvider(robot)
+            self.sequence = ProcessSequenceServer(node, provider, heartbeat_timeout=PULSE_TIMEOUT)
+            robot.sequence_provider = provider
+            robot.sequence_profile = provider.profile()
 
     def close(self):
+        if hasattr(self, "sequence"):
+            self.sequence.close()
         self.rpc.close()
         if hasattr(self, "action"):
             self.action.server.destroy()
